@@ -8,14 +8,14 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import {
-  AlertTriangle, ArrowRight, Check, ClipboardList, Loader2, Plus, Target,
-  Trash2, TrendingDown, Undo2,
+  AlertTriangle, ArrowRight, Check, ClipboardList, Info, Loader2, Plus,
+  Target, Trash2, TrendingDown, Undo2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
   api, type Plan as PlanData, type PlanFeasibility, type PlanSummary,
-  type PlanTrancheSpec,
+  type PlanSuggestion, type PlanTrancheSpec,
 } from "@/lib/api";
 import { Feasibility } from "@/pages/plan/Feasibility";
 
@@ -31,6 +31,16 @@ const HEADLINE_TONE: Record<string, string> = {
 
 const inputCls =
   "w-full rounded-lg border bg-background px-3 py-2 text-sm outline-none focus:border-primary/60";
+
+/** 默认值的出处。看不见它,用户就没法判断该不该改这个数。 */
+function Why({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="mt-1.5 flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
+      <Info className="mt-[2px] h-3 w-3 shrink-0 opacity-70" />
+      <span>{children}</span>
+    </p>
+  );
+}
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
@@ -60,6 +70,11 @@ function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
   const [falsifiers, setFalsifiers] = useState<string[]>([""]);
   const [takeProfits, setTakeProfits] = useState<string[]>([""]);
   const [feasibility, setFeasibility] = useState<PlanFeasibility | null>(null);
+  // 推导出来的默认值连同出处一起留着,好在每个字段旁边说明它从哪来。
+  const [why, setWhy] = useState<PlanSuggestion | null>(null);
+  // 用户动过的字段不再被二次推导覆盖——那是他的判断,不该被数据冲掉。
+  const [touched, setTouched] = useState<Set<string>>(new Set());
+  const touch = (key: string) => setTouched((prev) => new Set(prev).add(key));
   const [checking, setChecking] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -73,9 +88,31 @@ function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
   const check = async () => {
     setChecking(true);
     try {
-      setFeasibility(await api.getPlanFeasibility({
+      const data = await api.getPlanFeasibility({
         symbol, market, target_multiple: multiple, years,
-      }));
+      });
+      setFeasibility(data);
+      setWhy(data.suggestion);
+
+      // 只填用户没动过的字段。他改过的数字代表他的判断,数据不该覆盖它。
+      const s = data.suggestion;
+      if (!touched.has("months")) setMonths(s.months.value);
+      if (!touched.has("priceBelow")) setPriceBelow(s.price_below.value);
+      if (!touched.has("split")) {
+        setCalendarPct(s.split.calendar);
+        setPricePct(s.split.price);
+      }
+      if (!touched.has("falsifiers") && s.falsifiers.length) {
+        // 接在用户已写的后面,不动他写过的东西。
+        setFalsifiers((prev) => [
+          ...prev.filter((f) => f.trim()), ...s.falsifiers.map((f) => f.text),
+        ]);
+      }
+      if (!touched.has("takeProfits")) {
+        setTakeProfits((prev) => [
+          ...prev.filter((t) => t.trim()), s.take_profit.text,
+        ]);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "分析失败");
     } finally {
@@ -182,7 +219,7 @@ function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
         className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2.5 text-sm font-medium text-primary transition hover:bg-primary/15 disabled:opacity-50 sm:w-auto"
       >
         {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <Target className="h-4 w-4" />}
-        先看这个目标有多苛刻
+        {why ? "按最新行情重新推算" : "分析这只股票,并据此填好下面的计划"}
       </button>
 
       {feasibility && <Feasibility data={feasibility} />}
@@ -224,14 +261,18 @@ function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
           </Field>
         </div>
 
+        {why && <Why>{why.split.reason}</Why>}
+
         <div className="grid gap-4 sm:grid-cols-3">
           <Field label="日历批分几个月">
             <input className={inputCls} type="number" value={months}
-                   onChange={(e) => setMonths(Number(e.target.value))} />
+                   onChange={(e) => { touch("months"); setMonths(Number(e.target.value)); }} />
+            {why && <Why>{why.months.reason}</Why>}
           </Field>
           <Field label="价格批触发价">
             <input className={inputCls} type="number" value={priceBelow}
-                   onChange={(e) => setPriceBelow(Number(e.target.value))} />
+                   onChange={(e) => { touch("priceBelow"); setPriceBelow(Number(e.target.value)); }} />
+            {why && <Why>{why.price_below.reason}</Why>}
           </Field>
           <Field label="信号批的条件">
             <input className={inputCls} value={signalLabel}
@@ -248,7 +289,9 @@ function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
             买入之前写下来。任何一条出现,系统会把它顶到最前面,盖过所有加仓指令。
           </p>
         </div>
-        {list(falsifiers, setFalsifiers, "例:2028 年资本开支仍未下降")}
+        {list(falsifiers, (v) => { touch("falsifiers"); setFalsifiers(v); },
+              "例:2028 年资本开支仍未下降")}
+        {why?.falsifiers.map((f) => <Why key={f.text}>{f.reason}</Why>)}
       </div>
 
       <div className="space-y-4 rounded-2xl border bg-card p-5">
@@ -258,7 +301,9 @@ function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
             同样提前定好。目的不是卖在最高点,是把一部分利润真正落袋。
           </p>
         </div>
-        {list(takeProfits, setTakeProfits, "例:估值回到 18 倍以上,每涨一段卖 10%")}
+        {list(takeProfits, (v) => { touch("takeProfits"); setTakeProfits(v); },
+              "例:估值回到 18 倍以上,每涨一段卖 10%")}
+        {why && <Why>{why.take_profit.reason}</Why>}
       </div>
 
       <button

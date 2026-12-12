@@ -283,6 +283,30 @@ export interface PlanFeasibility {
   };
   /** 必须原样显示:它是这份数字的全部前提 */
   disclaimer: string;
+  /** 从这只股票自己的历史推出来的默认值,每项都带出处 */
+  suggestion: PlanSuggestion;
+}
+
+/** 默认值 + 它的出处。看得见出处,才知道该不该改它。 */
+export interface Suggested<T> {
+  value: T;
+  reason: string;
+}
+
+export interface PlanSuggestion {
+  months: Suggested<number>;
+  price_below: Suggested<number> & {
+    /** 现价距历史高点的跌幅 */
+    from_peak: number;
+    /** 已经比历史中位回撤还深——这批钱现在就能用,不必再等 */
+    already_deeper: boolean;
+  };
+  split: { calendar: number; price: number; signal: number; reason: string };
+  /** 含大回撤的历史窗口占比;样本不足时为 null */
+  drawdown_window_rate: number | null;
+  threshold: number;
+  take_profit: { text: string; reason: string };
+  falsifiers: { text: string; reason: string }[];
 }
 
 export interface PlanInstalment {

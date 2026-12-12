@@ -15,8 +15,9 @@ from typing import Any, Awaitable, Callable
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from src.plan.feasibility import assess
+from src.plan.feasibility import assess, find_drawdowns
 from src.plan.schedule import Instalment, Trigger, build_calendar
+from src.plan.suggest import suggest
 from src.plan.store import (
     PLAN_VERSION, delete_plan, executed_indices, flag_falsifier, list_plans,
     mark_executed, new_id, read_plan, undo_executed, write_plan,
@@ -123,8 +124,12 @@ def register_plan_routes(app: FastAPI, *, require_auth: AuthDep) -> None:
             raise HTTPException(status_code=502, detail=f"取行情失败:{exc}") from exc
 
         result = assess(close, target_multiple=payload.target_multiple, years=payload.years)
+        # 同一段行情顺手推出计划的默认值,省掉用户的八次判断里和价格有关的那几次。
+        defaults = suggest(close, find_drawdowns(close),
+                           years=payload.years, target_multiple=payload.target_multiple)
         return {
             **result,
+            "suggestion": defaults,
             "symbol": payload.symbol,
             "market": payload.market,
             "latest_price": float(close.iloc[-1]),
