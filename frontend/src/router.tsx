@@ -42,6 +42,9 @@ const PaperTrading = lazy(() =>
 const Learning = lazy(() =>
   import("@/pages/Learning").then((m) => ({ default: m.Learning })),
 );
+const Plan = lazy(() =>
+  import("@/pages/Plan").then((m) => ({ default: m.Plan })),
+);
 const Growth = lazy(() =>
   import("@/pages/Growth").then((m) => ({ default: m.Growth })),
 );
@@ -81,6 +84,7 @@ export const router = createBrowserRouter([
       { path: "/paper-trading", element: wrap(PaperTrading) },
       { path: "/learning", element: wrap(Learning) },
       { path: "/growth", element: wrap(Growth) },
+      { path: "/plan", element: wrap(Plan) },
       { path: "/edge", element: <Navigate to="/settings?tab=edge" replace /> },
       { path: "/analytics", element: <Navigate to="/settings?tab=analytics" replace /> },
       { path: "/alpha-zoo", element: wrap(AlphaZoo) },

@@ -244,6 +244,124 @@ export interface GrowthState {
   summary: GrowthSummary;
 }
 
+// ── 投资计划 ────────────────────────────────────────────────────────────────
+// 这里不产出收益预测。可达性回答的是"目标隐含多少年化、历史上多少比例的窗口
+// 达到过、路上要忍多深多久的回撤",全部来自真实行情。
+
+export interface PlanFeasibility {
+  symbol: string;
+  market: string;
+  latest_price: number;
+  /** 目标倍数反推出的年化,不是预测值 */
+  required_cagr: number;
+  target_multiple: number;
+  years: number;
+  history: { from: string | null; to: string | null; years_available: number };
+  windows: {
+    count: number;
+    /** 样本太少时为 false,此时 hit_rate 为 null */
+    enough: boolean;
+    hit_rate: number | null;
+    median: number | null;
+    worst: number | null;
+    best: number | null;
+    p25: number | null;
+    p75: number | null;
+  };
+  drawdowns: {
+    threshold: number;
+    count: number;
+    median_depth: number | null;
+    worst_depth: number | null;
+    median_recovery_days: number | null;
+    longest_recovery_days: number | null;
+    unrecovered: number;
+    items: {
+      peak_date: string; trough_date: string; depth: number;
+      fall_days: number; recovery_days: number | null;
+    }[];
+  };
+  /** 必须原样显示:它是这份数字的全部前提 */
+  disclaimer: string;
+}
+
+export interface PlanInstalment {
+  index: number;
+  due_date: string;
+  amount: number;
+}
+
+export interface PlanTrigger {
+  key: string;
+  kind: string;
+  label: string;
+  amount: number;
+  metric?: string;
+  below?: number | null;
+}
+
+export interface PlanTriggerState {
+  key: string;
+  label: string;
+  amount: number;
+  /** met 已成立 / waiting 等待中 / manual 人工确认 / unknown 读数缺失 */
+  state: "met" | "waiting" | "manual" | "unknown";
+  reading: number | null;
+  below?: number;
+  metric?: string;
+  distance_pct?: number | null;
+}
+
+export interface PlanInstruction {
+  today: string;
+  headline: {
+    kind: "falsified" | "take_profit" | "trigger_met" | "instalment_due" | "hold";
+    title: string;
+    detail: string;
+    items: string[];
+  };
+  due_instalments: { index: number; due_date: string; amount: number; overdue: boolean }[];
+  triggers: PlanTriggerState[];
+  stale_metrics: string[];
+}
+
+export interface PlanSummary {
+  id: string;
+  symbol: string;
+  market: string;
+  name: string;
+  total_amount: number;
+  years: number;
+  created_at: string;
+  status: string;
+}
+
+export interface Plan extends PlanSummary {
+  target_multiple: number;
+  start_date: string;
+  thesis: string;
+  instalments: PlanInstalment[];
+  triggers: PlanTrigger[];
+  falsifiers: string[];
+  take_profits: string[];
+  executed: { index: number; date: string; note: string }[];
+  falsifier_flags: Record<string, { date: string; note: string }>;
+  today: PlanInstruction;
+  readings: Record<string, number>;
+  price_error: string | null;
+  invested: number;
+  remaining: number;
+}
+
+export interface PlanTrancheSpec {
+  kind: "calendar" | "price" | "signal";
+  label: string;
+  amount: number;
+  months?: number;
+  metric?: string;
+  below?: number | null;
+}
+
 export interface UploadResult {
   status: string;
   file_path: string;
@@ -584,6 +702,33 @@ export const api = {
     }),
 
   // 个人成长:选项来自后端,避免前后端各存一份点选目录导致漂移
+  getPlanFeasibility: (body: {
+    symbol: string; market: string; target_multiple: number; years: number;
+  }) => request<PlanFeasibility>("/plan/feasibility", {
+    method: "POST", body: JSON.stringify(body),
+  }),
+  listPlans: () => request<{ items: PlanSummary[] }>("/plan"),
+  getPlan: (id: string) => request<Plan>(`/plan/${encodeURIComponent(id)}`),
+  createPlan: (body: {
+    symbol: string; market: string; name: string; total_amount: number;
+    years: number; target_multiple: number; start_date: string; thesis: string;
+    tranches: PlanTrancheSpec[]; falsifiers: string[]; take_profits: string[];
+  }) => request<Plan>("/plan", { method: "POST", body: JSON.stringify(body) }),
+  executePlanInstalment: (id: string, index: number, note = "") =>
+    request<Plan>(`/plan/${encodeURIComponent(id)}/execute`, {
+      method: "POST", body: JSON.stringify({ index, note }),
+    }),
+  undoPlanInstalment: (id: string, index: number) =>
+    request<Plan>(`/plan/${encodeURIComponent(id)}/undo`, {
+      method: "POST", body: JSON.stringify({ index }),
+    }),
+  flagPlanFalsifier: (id: string, key: string, flagged: boolean, note = "") =>
+    request<Plan>(`/plan/${encodeURIComponent(id)}/falsifier`, {
+      method: "POST", body: JSON.stringify({ key, flagged, note }),
+    }),
+  deletePlan: (id: string) =>
+    request<{ ok: boolean }>(`/plan/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   getGrowthState: () => request<GrowthState>("/growth/state"),
   getPractice: (lang: string, track?: string) =>
     request<PracticeState>(`/growth/practice?lang=${lang}${track ? `&track=${track}` : ""}`),
