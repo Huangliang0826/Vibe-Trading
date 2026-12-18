@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
-import { Moon, Sun, Plus, Trash2, Pencil, MessageSquare, ChevronsLeft, ChevronsRight, Settings, Loader2, LayoutDashboard, Radar, LineChart, Cpu, ChevronDown, ChevronRight, FileSearch, Briefcase, Menu, X, Newspaper, GraduationCap, Sprout } from "lucide-react";
+import { Moon, Sun, Plus, Trash2, Pencil, MessageSquare, ChevronsLeft, ChevronsRight, Settings, Loader2, LayoutDashboard, Radar, LineChart, Cpu, ChevronDown, ChevronRight, FileSearch, Briefcase, Menu, X, Newspaper, GraduationCap, Sprout, Wallet } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useDarkMode } from "@/hooks/useDarkMode";
 import { useApiHealth } from "@/hooks/useApiHealth";
@@ -16,6 +16,7 @@ const SHOW_SCANNER_NAV = false;
 
 const NAV = [
   { to: "/overview", icon: LayoutDashboard, label: "总览" },
+  { to: "/plan", icon: Wallet, label: "投资计划" },
   { to: "/growth", icon: Sprout, label: "个人成长" },
   { to: "/paper-trading", icon: Briefcase, label: "模拟盘" },
   { to: "/forecast", icon: LineChart, label: "走势预测" },
