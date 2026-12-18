@@ -71,6 +71,8 @@ export default defineConfig(({ mode }) => {
         "^/forecast/": apiProxy,
         // 带斜杠:``/growth`` 本身是 SPA 页面路由,只有 ``/growth/...`` 是 API。
         "^/growth/": apiProxy,
+        // 同上:``/plan`` 是页面,``/plan/state`` 是 API。
+        "^/plan/": apiProxy,
         "^/hstech/": apiProxy,
       },
     },

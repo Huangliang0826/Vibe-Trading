@@ -5604,6 +5604,9 @@ register_learning_routes(app, require_auth=require_local_or_auth)
 from src.api.growth_routes import register_growth_routes  # noqa: E402
 register_growth_routes(app, require_auth=require_local_or_auth)
 
+from src.api.plan_routes import register_plan_routes  # noqa: E402
+register_plan_routes(app, require_auth=require_local_or_auth)
+
 
 # ============================================================================
 # Main Entry Point

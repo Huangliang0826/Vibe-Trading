@@ -623,6 +623,14 @@ export const api = {
     request<PracticeState>(`/growth/practice/reset?lang=${lang}&track=${track}`,
       { method: "POST" }),
 
+  // 投资计划:整份文档存在后端,分析和建议在前端算
+  getPlanState: () => request<{ plan: unknown; updated_at: string | null }>("/plan/state"),
+  putPlanState: (plan: unknown) =>
+    request<{ plan: unknown; updated_at: string | null }>("/plan/state", {
+      method: "PUT",
+      body: JSON.stringify({ plan }),
+    }),
+
   getNewsCenterDates: () => request<string[]>("/news-center/dates"),
   getNewsCenterArticles: (filters: NewsCenterFilters = {}) => {
     const params = new URLSearchParams();
