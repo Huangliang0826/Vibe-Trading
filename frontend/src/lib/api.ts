@@ -309,6 +309,64 @@ export interface PlanSuggestion {
   falsifiers: { text: string; reason: string }[];
 }
 
+/** 真实持仓。聚合单位是**投资方向**而不是产品——四只不同公司的恒生科技
+ *  基金在风险上是同一个赌注,按产品看会把集中度看小。 */
+export interface HoldingDirection {
+  direction: string;
+  value: number;
+  weight: number;
+  pnl: number | null;
+  count: number;
+  platforms: string[];
+  proxy: string;
+  /** 现金、债券、逆回购——不该被当成股票去算回撤 */
+  defensive: boolean;
+}
+
+export interface Holdings {
+  as_of: string;
+  note: string;
+  total: number;
+  positions: {
+    name: string; direction: string; platform: string;
+    value_cny: number; pnl_cny: number | null; kind: string;
+  }[];
+  directions: HoldingDirection[];
+  exposure: {
+    total: number;
+    risky: number; risky_weight: number;
+    defensive: number; defensive_weight: number;
+    largest: HoldingDirection | null;
+    top3_weight: number;
+  };
+}
+
+/** 按当前权重还原的历史。不是预测,也不是你的真实历史账单。 */
+export interface HoldingsStress {
+  window: {
+    from: string; to: string; days: number;
+    tracked_weight: number; flat_weight: number;
+    missing: { direction: string; weight: number; why?: string }[];
+    components: { direction: string; weight: number; proxy: string }[];
+  };
+  worst_drawdown: number;
+  current_drawdown: number;
+  drawdowns: {
+    peak_date: string; trough_date: string; depth: number;
+    recovery_days: number | null;
+  }[];
+  per_direction: {
+    direction: string; weight: number; proxy: string;
+    own_worst: number;
+    /** 该方向最深的时候,单它一项把总资产拖下去多少 */
+    contribution: number;
+  }[];
+  tolerance: number | null;
+  /** 历史最深的一次,用掉了你那条承受线的百分之多少 */
+  used_tolerance?: number;
+  disclaimer: string;
+}
+
 export interface PlanInstalment {
   index: number;
   due_date: string;
@@ -375,6 +433,8 @@ export interface Plan extends PlanSummary {
   price_error: string | null;
   invested: number;
   remaining: number;
+  /** 这笔钱占全部身家多少。同样一次 -70%,压 5% 和压 50% 是两回事。 */
+  share_of_assets: { total_assets: number; as_of: string; weight: number } | null;
 }
 
 export interface PlanTrancheSpec {
@@ -731,6 +791,9 @@ export const api = {
   }) => request<PlanFeasibility>("/plan/feasibility", {
     method: "POST", body: JSON.stringify(body),
   }),
+  getHoldings: () => request<Holdings>("/plan/holdings"),
+  getHoldingsStress: (tolerance = 0.5) =>
+    request<HoldingsStress>(`/plan/holdings/stress?tolerance=${tolerance}`),
   listPlans: () => request<{ items: PlanSummary[] }>("/plan"),
   getPlan: (id: string) => request<Plan>(`/plan/${encodeURIComponent(id)}`),
   createPlan: (body: {

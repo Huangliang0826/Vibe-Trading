@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 
 from src.plan.feasibility import assess, find_drawdowns
 from src.plan.schedule import Instalment, Trigger, build_calendar
+from src.plan.holdings import by_direction, exposure, read_holdings
+from src.plan.portfolio_history import stress
 from src.plan.suggest import suggest
 from src.plan.store import (
     PLAN_VERSION, delete_plan, executed_indices, flag_falsifier, list_plans,
@@ -51,6 +53,16 @@ def _load_close(symbol: str, market: str):
     if frame is None or frame.empty:
         raise ValueError(f"取不到 {code} 的历史行情")
     return frame["close"]
+
+
+def _load_many(codes: list[str]) -> dict:
+    """一次取多个标的。取不到的直接略过——调用方会把它们按不波动处理
+    并列出来,比整个请求失败有用。"""
+    from backtest.loaders.yfinance_loader import DataLoader
+
+    raw = DataLoader().fetch(codes, HISTORY_START, _today(), interval="1D")
+    return {c: raw[c]["close"] for c in codes
+            if raw.get(c) is not None and not raw[c].empty}
 
 
 def _instalments(plan: dict) -> list[Instalment]:
@@ -166,10 +178,18 @@ def register_plan_routes(app: FastAPI, *, require_auth: AuthDep) -> None:
             next((i["amount"] for i in plan["instalments"] if i["index"] == e["index"]), 0.0)
             for e in plan.get("executed") or []
         )
+        # 这笔钱占全部身家多少。同样一次 -70%,压 5% 是学费,压 50% 是另一回事。
+        share = None
+        held = read_holdings()
+        if held and held.total > 0:
+            share = {"total_assets": held.total, "as_of": held.as_of,
+                     "weight": plan["total_amount"] / held.total}
+
         return {
             **plan, "today": instruction, "readings": readings,
             "price_error": price_error, "invested": invested,
             "remaining": plan["total_amount"] - invested,
+            "share_of_assets": share,
         }
 
     @router.get("")
@@ -229,6 +249,36 @@ def register_plan_routes(app: FastAPI, *, require_auth: AuthDep) -> None:
         if plan is None:
             raise HTTPException(status_code=404, detail="找不到这个计划")
         return plan
+
+    @router.get("/holdings")
+    async def holdings():
+        """真实持仓。只记录和聚合,不给建议。"""
+        held = read_holdings()
+        if held is None:
+            raise HTTPException(status_code=404, detail="还没有录入持仓")
+        return {
+            "as_of": held.as_of, "note": held.note, "total": held.total,
+            "positions": [vars(p) for p in held.positions],
+            "directions": by_direction(held),
+            "exposure": exposure(held),
+        }
+
+    @router.get("/holdings/stress")
+    async def holdings_stress(tolerance: float = Query(0.5, gt=0, le=1)):
+        """按当前权重还原组合历史上经历过什么。不是预测,也不是你的历史账单。"""
+        held = read_holdings()
+        if held is None:
+            raise HTTPException(status_code=404, detail="还没有录入持仓")
+
+        proxies = sorted({g["proxy"] for g in by_direction(held) if g["proxy"]})
+        try:
+            closes = await asyncio.to_thread(_load_many, proxies)
+            return await asyncio.to_thread(stress, held, closes, tolerance)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("holdings stress: %s", exc)
+            raise HTTPException(status_code=502, detail=f"取行情失败:{exc}") from exc
 
     @router.get("/{plan_id}")
     async def detail(plan_id: str, with_price: bool = Query(True)):

@@ -16,8 +16,8 @@ const SHOW_SCANNER_NAV = false;
 
 const NAV = [
   { to: "/overview", icon: LayoutDashboard, label: "总览" },
-  { to: "/growth", icon: Sprout, label: "个人成长" },
   { to: "/plan", icon: ClipboardList, label: "投资计划" },
+  { to: "/growth", icon: Sprout, label: "个人成长" },
   { to: "/paper-trading", icon: Briefcase, label: "模拟盘" },
   { to: "/forecast", icon: LineChart, label: "走势预测" },
   { to: "/hstech", icon: Cpu, label: "恒生科技", hidden: !SHOW_HSTECH_NAV },

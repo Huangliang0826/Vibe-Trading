@@ -18,6 +18,7 @@ import {
   type PlanSuggestion, type PlanTrancheSpec,
 } from "@/lib/api";
 import { Feasibility } from "@/pages/plan/Feasibility";
+import { Holdings } from "@/pages/plan/Holdings";
 
 const money = (v: number) => v.toLocaleString("zh-CN", { maximumFractionDigits: 0 });
 
@@ -379,6 +380,18 @@ function Detail({ plan, onChange, onBack }: {
         ))}
       </div>
 
+      {plan.share_of_assets && (
+        <p className="rounded-xl border border-dashed px-4 py-3 text-sm leading-relaxed text-muted-foreground">
+          这笔 {(plan.total_amount / 10_000).toFixed(0)} 万是你全部资产的{" "}
+          <span className="font-medium text-foreground">
+            {(plan.share_of_assets.weight * 100).toFixed(1)}%
+          </span>
+          (总资产 {(plan.share_of_assets.total_assets / 10_000).toFixed(0)} 万,
+          截至 {plan.share_of_assets.as_of})。同样一次大回撤,压上多少身家决定了
+          它是学费还是别的东西。
+        </p>
+      )}
+
       {plan.price_error && (
         <p className="rounded-xl border border-dashed px-4 py-3 text-sm text-muted-foreground">
           取不到现价({plan.price_error}),价格类触发条件这次没有判断。
@@ -559,7 +572,10 @@ export function Plan() {
   }
 
   return shell(
-    <div className="space-y-4">
+    <div className="space-y-6">
+      <Holdings />
+
+      <div className="space-y-4">
       <button
         type="button"
         onClick={() => setCreating(true)}
@@ -593,6 +609,7 @@ export function Plan() {
           ))}
         </ul>
       )}
+      </div>
     </div>,
   );
 }

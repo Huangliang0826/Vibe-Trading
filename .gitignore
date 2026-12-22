@@ -92,3 +92,7 @@ AGENTS.md
 # Alpha Zoo wiki artifacts (generated, not source)
 wiki/alpha-library/manifest.json
 wiki/alpha-library/content/
+
+# 真实持仓/身家数据,永不入库
+holdings.json
+**/seed_holdings.py
