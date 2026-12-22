@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
 from datetime import date
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from src.plan.feasibility import assess, find_drawdowns
 from src.plan.schedule import Instalment, Trigger, build_calendar
 from src.plan import doc_store
+from src.plan.costs import holding_costs
+from src.plan.trade_costs import analyse as analyse_trades, from_records
 from src.plan.holdings import by_direction, exposure, read_holdings
 from src.plan.portfolio_history import stress
 from src.plan.suggest import suggest
@@ -32,6 +36,9 @@ AuthDep = Callable[..., Awaitable[Any] | Any]
 
 #: 取多久的历史。滚动窗口要够多才有统计意义,所以尽量往前拿。
 HISTORY_START = "2005-01-01"
+
+#: 成交流水的大小上限。几年的明细也就几百 KB。
+MAX_JOURNAL_BYTES = 10 * 1024 * 1024
 
 
 def _today() -> str:
@@ -266,6 +273,45 @@ def register_plan_routes(app: FastAPI, *, require_auth: AuthDep) -> None:
             return doc_store.write_doc(body.plan)
         except ValueError as exc:
             raise HTTPException(status_code=413, detail="计划文档过大") from exc
+
+    @router.get("/costs")
+    async def costs():
+        """持有成本:每年从净值里被扣掉多少。只要有持仓就能算。"""
+        doc = (doc_store.read_doc() or {}).get("plan")
+        if not isinstance(doc, dict) or not doc.get("holdings"):
+            raise HTTPException(status_code=404, detail="还没有录入持仓")
+        return holding_costs(doc)
+
+    @router.post("/costs/trades")
+    async def trade_costs(file: UploadFile = File(...)):
+        """交易成本:上传券商成交流水(csv/xlsx),算出实际付了多少佣金印花税。
+
+        文件只在内存里过一道,算完即弃——这是成交明细,没有留在磁盘上的必要。
+        """
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in {".csv", ".xlsx", ".xls"}:
+            raise HTTPException(status_code=415, detail="只支持 csv / xlsx / xls")
+
+        raw = await file.read()
+        if len(raw) > MAX_JOURNAL_BYTES:
+            raise HTTPException(status_code=413, detail="文件过大")
+
+        def _run() -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"journal{suffix}"
+                path.write_bytes(raw)
+                from src.tools.trade_journal_parsers import parse_file
+
+                fmt, records = parse_file(path)
+                doc = (doc_store.read_doc() or {}).get("plan") or {}
+                total = holding_costs(doc)["total_value"] if doc.get("holdings") else None
+                result = analyse_trades(from_records(records), portfolio_value=total)
+                return {**result, "format": fmt}
+
+        try:
+            return await asyncio.to_thread(_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"解析失败:{exc}") from exc
 
     @router.get("/holdings")
     async def holdings():

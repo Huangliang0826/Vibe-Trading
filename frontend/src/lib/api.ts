@@ -367,6 +367,47 @@ export interface HoldingsStress {
   disclaimer: string;
 }
 
+/** 持有成本:从净值里按天扣掉的那部分,对账单上看不到。 */
+export interface HoldingCostRow {
+  id: string; name: string; platform: string; theme: string;
+  value: number; rate: number; cost: number;
+  category: string; basis: string; c_class: boolean;
+  /** 费率是推断的,还是用户填的实际值 */
+  estimated: boolean;
+}
+
+export interface HoldingCosts {
+  rows: HoldingCostRow[];
+  by_category: { category: string; value: number; cost: number; count: number }[];
+  total_value: number;
+  annual_cost: number;
+  /** 每年从总资产里扣掉百分之几 */
+  annual_drag: number;
+  estimated_cost: number;
+  estimated_value: number;
+  estimated_share: number;
+  c_class: {
+    count: number; value: number; annual_saving: number;
+    switch_cost: number; breakeven_years: number | null;
+    items: HoldingCostRow[];
+  };
+}
+
+/** 交易成本:对账单上写明的那部分。要有成交流水才能算。 */
+export interface TradeCosts {
+  empty: boolean;
+  trades: number;
+  format?: string;
+  from?: string; to?: string; years?: number;
+  turnover?: number; fees?: number; fee_rate?: number; annual_fees?: number;
+  annual_drag?: number; annual_turnover_ratio?: number;
+  by_market?: { market: string; turnover: number; fees: number; count: number; fee_rate: number }[];
+  by_year?: { year: string; turnover: number; fees: number; count: number; fee_rate: number }[];
+  biggest?: { date: string; name: string; side: string; amount: number; fee: number }[];
+  /** 这张表没覆盖什么——必须显示 */
+  not_covered?: string[];
+}
+
 export interface PlanInstalment {
   index: number;
   due_date: string;
@@ -456,6 +497,22 @@ async function uploadFile(file: File): Promise<UploadResult> {
   const form = new FormData();
   form.append("file", file);
   const res = await fetch(`${BASE}/upload`, { method: "POST", headers: authHeaders(), body: form });
+  if (!res.ok) {
+    throw await errorFromResponse(res);
+  }
+  return res.json();
+}
+
+/** 成交流水上传。
+ *
+ *  不走 ``request``:那里固定设 Content-Type: application/json,会盖掉
+ *  FormData 自带的 multipart 边界,后端就收不到文件了。 */
+async function analyseTradeCosts(file: File): Promise<TradeCosts> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${BASE}/plan/costs/trades`, {
+    method: "POST", headers: authHeaders(), body: form,
+  });
   if (!res.ok) {
     throw await errorFromResponse(res);
   }
@@ -798,6 +855,8 @@ export const api = {
     request<{ plan: unknown; updated_at: string | null }>("/plan/state", {
       method: "PUT", body: JSON.stringify({ plan }),
     }),
+  getHoldingCosts: () => request<HoldingCosts>("/plan/costs"),
+  analyseTradeCosts,
   getHoldings: () => request<Holdings>("/plan/holdings"),
   getHoldingsStress: (tolerance = 0.5) =>
     request<HoldingsStress>(`/plan/holdings/stress?tolerance=${tolerance}`),

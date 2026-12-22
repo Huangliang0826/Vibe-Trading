@@ -22,6 +22,7 @@ import {
   Trash2,
   Upload,
   Wallet,
+  Coins,
   Target,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -52,6 +53,7 @@ import {
   type Summary,
 } from "@/lib/plan/analysis";
 import { Commitment } from "@/pages/plan/Commitment";
+import { Costs } from "@/pages/plan/Costs";
 import { RealPriceHistory } from "@/pages/plan/Holdings";
 
 const CACHE_KEY = "plan-cache-v1";
@@ -1045,6 +1047,7 @@ const TABS = [
   { key: "actions", label: "行动", icon: ClipboardList },
   // 单只股票的建仓契约。和上面四个是两件事:那边管整体该长什么样,
   // 这里管某一笔具体怎么买、什么时候认错。
+  { key: "costs", label: "成本", icon: Coins },
   { key: "commitment", label: "建仓计划", icon: Target },
   { key: "settings", label: "设置", icon: Settings2 },
 ] as const;
@@ -1129,6 +1132,7 @@ export function Plan() {
       {tab === "holdings" && <HoldingsPanel plan={plan} sum={sum} update={update} today={today} />}
       {tab === "advice" && <AdvicePanel plan={plan} advice={advice} update={update} today={today} />}
       {tab === "actions" && <ActionsPanel plan={plan} update={update} today={today} />}
+      {tab === "costs" && <Costs />}
       {tab === "commitment" && <Commitment />}
       {tab === "settings" && <SettingsPanel plan={plan} update={update} />}
     </div>
