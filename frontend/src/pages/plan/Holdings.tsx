@@ -1,35 +1,23 @@
-/** 我的持仓。
+/** 这个配比历史上经历过什么。
  *
- *  这一屏存在的理由很具体:计划 tab 原本知道"你要投多少钱",却不知道
- *  "这是你全部身家的百分之几"。而后面那个比例,才决定了同一次回撤是学费
- *  还是灾难。
+ *  总览里那个压力测试用的是**你自己设的假设跌幅**(中国股 -45%、全球股 -30%
+ *  之类),回答"如果这样会怎样"。这一屏不同:它把你今天的权重套到**真实行情**
+ *  上,回答"实际发生过什么"。
  *
- *  它只做记录、聚合和还原历史,**不给建议**。看到集中度之后怎么办,是你的事。
+ *  两个都要,因为它们会答出不同的数,而差在哪里本身就是信息。
+ *
+ *  必须说清楚的是:用的是今天的权重,不是你当年真实的仓位,所以它不是你的
+ *  历史账单;区间也受最短的那个标的限制。
  */
 import { useEffect, useState } from "react";
-import { AlertTriangle, Layers, Loader2, TrendingDown, Wallet } from "lucide-react";
+import { AlertTriangle, Loader2, TrendingDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { api, type Holdings as HoldingsData, type HoldingsStress } from "@/lib/api";
 
-const wan = (v: number) => `${(v / 10_000).toLocaleString("zh-CN", {
-  maximumFractionDigits: 1,
-})} 万`;
 const pct = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : `${(v * 100).toFixed(d)}%`;
 
-function Bar({ weight, defensive }: { weight: number; defensive: boolean }) {
-  return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-      <div
-        className={cn("h-full rounded-full",
-          defensive ? "bg-muted-foreground/40" : "bg-primary")}
-        style={{ width: `${Math.max(weight * 100, 0.6)}%` }}
-      />
-    </div>
-  );
-}
-
-export function Holdings() {
+export function RealPriceHistory() {
   const [data, setData] = useState<HoldingsData | null>(null);
   const [stress, setStress] = useState<HoldingsStress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -58,70 +46,8 @@ export function Holdings() {
     );
   }
 
-  const e = data.exposure;
-
   return (
     <div className="space-y-5">
-      <div className="space-y-4 rounded-2xl border bg-card p-5">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Wallet className="h-4 w-4 text-muted-foreground" />
-            <h2 className="text-[15px] font-medium">我的持仓</h2>
-          </div>
-          <span className="text-xs text-muted-foreground">
-            {data.positions.length} 项 · 截至 {data.as_of}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {[
-            { label: "总资产", value: wan(data.total) },
-            { label: "会大幅波动的部分", value: pct(e.risky_weight, 0) },
-            { label: "前三大方向合计", value: pct(e.top3_weight, 0) },
-          ].map((row) => (
-            <div key={row.label} className="rounded-xl border p-4">
-              <p className="text-xs text-muted-foreground">{row.label}</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums">{row.value}</p>
-            </div>
-          ))}
-        </div>
-
-        <ul className="space-y-2.5">
-          {data.directions.map((d) => (
-            <li key={d.direction} className="space-y-1.5">
-              <div className="flex items-baseline justify-between gap-3 text-sm">
-                <span className="flex min-w-0 items-baseline gap-2">
-                  <span className={cn("truncate",
-                    d.weight >= 0.1 && !d.defensive && "font-medium")}>
-                    {d.direction}
-                  </span>
-                  {d.count > 1 && (
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {d.count} 项 · {d.platforms.length} 个平台
-                    </span>
-                  )}
-                </span>
-                <span className="shrink-0 tabular-nums">
-                  <span className="font-medium">{pct(d.weight)}</span>
-                  <span className="ml-2 text-muted-foreground">{wan(d.value)}</span>
-                  {d.pnl !== null && (
-                    <span className={cn("ml-2",
-                      d.pnl < 0 ? "text-destructive" : "text-primary")}>
-                      {d.pnl > 0 ? "+" : ""}{wan(d.pnl)}
-                    </span>
-                  )}
-                </span>
-              </div>
-              <Bar weight={d.weight} defensive={d.defensive} />
-            </li>
-          ))}
-        </ul>
-
-        {data.note && (
-          <p className="text-xs leading-relaxed text-muted-foreground">{data.note}</p>
-        )}
-      </div>
-
       {/* ── 按当前权重还原的历史 ───────────────────────────────────── */}
       <div className="space-y-4 rounded-2xl border bg-card p-5">
         <div className="flex items-center gap-2">
@@ -220,14 +146,6 @@ export function Holdings() {
         )}
       </div>
 
-      <p className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground">
-        <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-        <span>
-          按<span className="font-medium text-foreground">投资方向</span>合并,不按产品。
-          四只不同公司的恒生科技基金在不同平台上是四行,在风险上是同一个赌注——
-          分开看会把集中度看小。
-        </span>
-      </p>
     </div>
   );
 }

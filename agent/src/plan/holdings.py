@@ -7,14 +7,14 @@
 这里只记录和聚合,**不给建议**。聚合的单位是**投资方向**而不是产品:四只
 不同公司的恒生科技基金在不同平台上看是四行,在风险上是同一个赌注,分开
 看会把集中度看小。
+
+数据来自 :mod:`doc_store` 里那份计划文档——和前端编辑的是同一份,不另存一套。
+两套持仓一定会有一套变旧,而变旧的那套不会报错,只会悄悄给出错的数。
 """
 
 from __future__ import annotations
 
-import json
-import os
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from dataclasses import dataclass, field
 
 #: 每个投资方向用哪个标的来还原历史。指数代码(000300.SS 之类)在行情源上
 #: 取不到,所以用实际交易的 ETF 代理——它正是你买的那类东西。
@@ -108,30 +108,69 @@ def exposure(h: Holdings) -> dict:
     }
 
 
-# ── 存储 ─────────────────────────────────────────────────────────────────────
+# ── 从计划文档读 ─────────────────────────────────────────────────────────────
 
-def _path() -> Path:
-    root = Path(os.environ.get("VIBE_TRADING_HOME", Path.home() / ".vibe-trading"))
-    return root / "holdings.json"
+#: 混合产品(股债混合)取不到行情代理时,按股票占比折算风险敞口。
+DEFAULT_EQUITY_SHARE = 0.5
+
+
+def from_doc(doc: dict) -> Holdings:
+    """把前端那份计划文档翻译成这里用的形状。
+
+    只取算组合回撤需要的东西:折算成人民币的市值、投资方向、平台。
+    股债混合产品只把**股票那部分**算进对应方向,剩下的归债券——
+    整笔算成股票会凭空放大回撤。
+    """
+    settings = doc.get("settings") or {}
+    fx = settings.get("fx") or {}
+    out: list[Position] = []
+
+    for h in doc.get("holdings") or []:
+        currency = h.get("currency", "CNY")
+        rate = 1.0 if currency == "CNY" else float(fx.get(currency) or 0.0)
+        value = float(h.get("value") or 0.0) * rate
+        if value <= 0:
+            continue
+        kind = h.get("kind", "equity")
+        theme = h.get("theme") or h.get("name") or "未分类"
+        platform = h.get("platform") or "未分类"
+        pnl = h.get("pnl")
+        pnl = float(pnl) * rate if pnl is not None else None
+
+        if kind == "mixed":
+            share = float(h.get("equityShare") or DEFAULT_EQUITY_SHARE)
+            share = min(1.0, max(0.0, share))
+            out.append(Position(h.get("name", ""), theme, platform, value * share,
+                                pnl, "fund"))
+            out.append(Position(f"{h.get('name', '')}(债券部分)", "债券基金", platform,
+                                value * (1 - share), None, "bond"))
+            continue
+
+        direction = {"cash": _cash_direction(theme), "bond": "债券基金"}.get(kind, theme)
+        out.append(Position(h.get("name", ""), direction, platform, value, pnl, kind))
+
+    return Holdings(as_of=_latest_update(doc), positions=out)
+
+
+def _cash_direction(theme: str) -> str:
+    """现金类保留自己的方向名(现金 / 国债逆回购),它们的流动性不一样。"""
+    return theme if theme in DEFENSIVE else "现金"
+
+
+def _latest_update(doc: dict) -> str:
+    dates = [h.get("updatedAt") for h in doc.get("holdings") or [] if h.get("updatedAt")]
+    return max(dates) if dates else ""
 
 
 def read_holdings() -> Holdings | None:
-    p = _path()
-    if not p.exists():
+    """当前持仓。没有文档、或文档里没有持仓时返回 None。
+
+    返回空持仓会让"总资产 0"看起来是真的,占比全部变成除零。
+    """
+    from .doc_store import read_doc
+
+    doc = (read_doc() or {}).get("plan")
+    if not isinstance(doc, dict) or not doc.get("holdings"):
         return None
-    raw = json.loads(p.read_text("utf-8"))
-    return Holdings(
-        as_of=raw.get("as_of", ""), note=raw.get("note", ""),
-        positions=[Position(**d) for d in raw.get("positions", [])],
-    )
-
-
-def write_holdings(h: Holdings) -> Holdings:
-    p = _path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"as_of": h.as_of, "note": h.note,
-               "positions": [asdict(x) for x in h.positions]}
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), "utf-8")
-    # 这是全部身家的清单,权限收紧到只有本人可读。
-    p.chmod(0o600)
-    return h
+    held = from_doc(doc)
+    return held if held.positions else None

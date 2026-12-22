@@ -791,6 +791,13 @@ export const api = {
   }) => request<PlanFeasibility>("/plan/feasibility", {
     method: "POST", body: JSON.stringify(body),
   }),
+  // 整份计划文档(持仓 / 参数 / 行动 / 笔记)。分析和建议在前端算,后端只存。
+  getPlanState: () =>
+    request<{ plan: unknown; updated_at: string | null }>("/plan/state"),
+  putPlanState: (plan: unknown) =>
+    request<{ plan: unknown; updated_at: string | null }>("/plan/state", {
+      method: "PUT", body: JSON.stringify({ plan }),
+    }),
   getHoldings: () => request<Holdings>("/plan/holdings"),
   getHoldingsStress: (tolerance = 0.5) =>
     request<HoldingsStress>(`/plan/holdings/stress?tolerance=${tolerance}`),

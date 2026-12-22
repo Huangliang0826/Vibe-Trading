@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from src.plan.holdings import (
-    Holdings, Position, by_direction, exposure, read_holdings, write_holdings,
+    Holdings, Position, by_direction, exposure, from_doc, read_holdings,
 )
 from src.plan.portfolio_history import MIN_TRACKED_WEIGHT, build_index, stress
 
@@ -23,7 +23,14 @@ def _series(values: list[float], start: str) -> pd.Series:
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path))
+    """把运行时目录指到临时路径。
+
+    不这么做,测试会直接读写 ~/.vibe-trading 里**真实的资产明细**——
+    一个写入型用例就能把它覆盖掉。按项目惯例 monkeypatch get_runtime_root。
+    """
+    from src.plan import doc_store
+
+    monkeypatch.setattr(doc_store, "get_runtime_root", lambda: tmp_path)
     return tmp_path
 
 
@@ -126,21 +133,36 @@ def test_stress_reports_how_much_of_the_tolerance_a_crash_used():
     assert r["drawdowns"][0]["depth"] < 0
 
 
-def test_holdings_round_trip_through_disk(home):
-    h = Holdings(as_of="2026-12-17", note="备注", positions=[
-        Position("某股票", "某方向", "券商", 123_456.78, -1_000.0, "stock", "0700", "hk"),
-    ])
-    write_holdings(h)
-    back = read_holdings()
+def test_foreign_currency_is_converted_with_the_documents_own_rates():
+    # 原币记账是重点:汇率变了市值跟着变,不用一笔笔手改。
+    doc = {
+        "settings": {"fx": {"HKD": 0.9, "EUR": 7.2}},
+        "holdings": [
+            {"name": "港股", "theme": "腾讯控股", "platform": "券商", "kind": "equity",
+             "currency": "HKD", "value": 100_000, "pnl": -1_000, "updatedAt": "2026-12-17"},
+            {"name": "欧股", "theme": "英伟达", "platform": "欧洲", "kind": "equity",
+             "currency": "EUR", "value": 1_000, "updatedAt": "2026-12-16"},
+        ],
+    }
+    h = from_doc(doc)
+    assert h.total == pytest.approx(90_000 + 7_200)
+    assert h.positions[0].pnl_cny == pytest.approx(-900)      # 盈亏也要换算
+    assert h.as_of == "2026-12-17"                            # 取最新的那个日期
 
-    assert back is not None
-    assert back.as_of == "2026-12-17" and back.note == "备注"
-    assert back.positions[0].symbol == "0700"
-    assert back.total == pytest.approx(123_456.78)
-    # 全部身家的清单,不该让同机器上的其他用户读到。
-    assert oct((home / "holdings.json").stat().st_mode)[-3:] == "600"
+
+def test_a_mixed_product_only_counts_its_equity_half_as_equity():
+    # 整笔算成股票会凭空放大回撤——这是股债混合产品最容易出的错。
+    doc = {
+        "settings": {"fx": {}},
+        "holdings": [{"name": "某投顾组合", "theme": "组合投顾", "platform": "平台",
+                      "kind": "mixed", "currency": "CNY", "value": 100_000,
+                      "equityShare": 0.4, "updatedAt": "2026-12-17"}],
+    }
+    groups = {g["direction"]: g["value"] for g in by_direction(from_doc(doc))}
+    assert groups["组合投顾"] == pytest.approx(40_000)
+    assert groups["债券基金"] == pytest.approx(60_000)
 
 
-def test_no_holdings_file_reads_as_none_not_an_empty_portfolio(home):
+def test_an_empty_document_reads_as_none_not_an_empty_portfolio(home):
     # 返回空持仓会让"总资产 0"看起来是真的,占比全部变成除零。
     assert read_holdings() is None

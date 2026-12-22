@@ -1,615 +1,1136 @@
-/** 投资计划:把一个想法变成有日期、有条件、有认错线的契约,然后每天督促你执行。
+/** 投资计划:持仓、目标配置、规则建议和行动清单。
  *
- *  这一页的出口是「今天该做什么」那一句话。其余所有东西——建仓表、触发条件、
- *  证伪清单——都是为了让那句话可信。
- *
- *  规则定稿后不提供"修改"入口,只能作废重来。允许随手改规则的计划等于没有规则,
- *  而真正需要纪律的时刻,正是最想把线往下挪一点的时刻。
+ *  数据存在后端 /plan/state(本机文件),浏览器 localStorage 只做离线缓存。
+ *  建议由 lib/plan/analysis.ts 的纯函数从持仓和参数算出,不是模型生成的。
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
-  AlertTriangle, ArrowRight, Check, ClipboardList, Info, Loader2, Plus,
-  Target, Trash2, TrendingDown, Undo2,
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  ClipboardList,
+  Download,
+  Info,
+  Lightbulb,
+  ListTodo,
+  Pencil,
+  PieChart,
+  Plus,
+  Settings2,
+  SkipForward,
+  Trash2,
+  Upload,
+  Wallet,
+  Target,
 } from "lucide-react";
-import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { api } from "@/lib/api";
 import {
-  api, type Plan as PlanData, type PlanFeasibility, type PlanSummary,
-  type PlanSuggestion, type PlanTrancheSpec,
-} from "@/lib/api";
-import { Feasibility } from "@/pages/plan/Feasibility";
-import { Holdings } from "@/pages/plan/Holdings";
+  CURRENCIES,
+  SLEEVES,
+  emptyPlan,
+  newId,
+  normalizePlan,
+  ymd,
+  type AssetKind,
+  type Currency,
+  type Holding,
+  type PlanAction,
+  type PlanDoc,
+  type Recur,
+} from "@/lib/plan/model";
+import {
+  batchActions,
+  bucketActions,
+  completeAction,
+  suggestions as buildSuggestions,
+  summarize,
+  toCny,
+  type Level,
+  type Suggestion,
+  type Summary,
+} from "@/lib/plan/analysis";
+import { Commitment } from "@/pages/plan/Commitment";
+import { RealPriceHistory } from "@/pages/plan/Holdings";
 
-const money = (v: number) => v.toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+const CACHE_KEY = "plan-cache-v1";
 
-const HEADLINE_TONE: Record<string, string> = {
-  falsified: "border-destructive/50 bg-destructive/[0.06]",
-  take_profit: "border-amber-500/50 bg-amber-500/[0.06]",
-  trigger_met: "border-primary/50 bg-primary/[0.07]",
-  instalment_due: "border-primary/40 bg-primary/[0.05]",
-  hold: "",
-};
+// ── 格式化 ──────────────────────────────────────────────────────────────────
+const fmtWan = (n: number) => `${(n / 10_000).toLocaleString("zh-CN", { maximumFractionDigits: n >= 1_000_000 ? 0 : 1 })} 万`;
+const fmtMoney = (n: number) => n.toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+const fmtPct = (n: number) => `${(n * 100).toFixed(1)}%`;
 
 const inputCls =
-  "w-full rounded-lg border bg-background px-3 py-2 text-sm outline-none focus:border-primary/60";
+  "w-full rounded-lg border bg-background px-3 py-2 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20";
+const btnPrimary =
+  "inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:opacity-90 disabled:opacity-50";
+const btnGhost =
+  "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-40";
+const card = "rounded-2xl border bg-card p-5";
 
-/** 默认值的出处。看不见它,用户就没法判断该不该改这个数。 */
-function Why({ children }: { children: React.ReactNode }) {
+const LEVEL_META: Record<Level, { label: string; cls: string; icon: typeof Info }> = {
+  high: { label: "优先", cls: "bg-red-500/10 text-red-600 dark:text-red-400", icon: AlertTriangle },
+  medium: { label: "注意", cls: "bg-amber-500/10 text-amber-700 dark:text-amber-400", icon: Lightbulb },
+  info: { label: "参考", cls: "bg-muted text-muted-foreground", icon: Info },
+};
+
+const KIND_LABEL: Record<AssetKind, string> = { cash: "现金", bond: "债券", equity: "股票", mixed: "股债混合" };
+const RECUR_LABEL: Record<Recur, string> = { none: "一次", monthly: "每月", quarterly: "每季", yearly: "每年" };
+
+// ── 数据 ────────────────────────────────────────────────────────────────────
+type SaveState = "loading" | "saved" | "saving" | "offline";
+
+function readCache(): PlanDoc | null {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY);
+    return raw ? normalizePlan(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(plan: PlanDoc) {
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify(plan));
+  } catch {
+    /* 存储不可用时只依赖后端 */
+  }
+}
+
+function usePlan() {
+  const [plan, setPlan] = useState<PlanDoc>(() => readCache() ?? emptyPlan());
+  const [state, setState] = useState<SaveState>("loading");
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getPlanState()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.plan) {
+          const p = normalizePlan(res.plan);
+          setPlan(p);
+          writeCache(p);
+        } else {
+          // 后端还没有计划,但浏览器里有离线时的改动:补传上去
+          const cached = readCache();
+          if (cached && cached.holdings.length) void api.putPlanState(cached).catch(() => undefined);
+        }
+        setState("saved");
+      })
+      .catch(() => {
+        if (!cancelled) setState("offline");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const push = useCallback((p: PlanDoc) => {
+    if (timer.current) clearTimeout(timer.current);
+    setState("saving");
+    timer.current = setTimeout(() => {
+      api
+        .putPlanState(p)
+        .then(() => setState("saved"))
+        .catch(() => setState("offline"));
+    }, 600);
+  }, []);
+
+  const update = useCallback(
+    (fn: (p: PlanDoc) => PlanDoc) => {
+      setPlan((prev) => {
+        const next = fn(prev);
+        if (next === prev) return prev;
+        writeCache(next);
+        push(next);
+        return next;
+      });
+    },
+    [push],
+  );
+
+  return { plan, update, state };
+}
+
+// ── 小组件 ──────────────────────────────────────────────────────────────────
+
+/** 数字输入:显示值 = 实际值 / scale,失焦或回车时提交。 */
+function NumInput({
+  value,
+  onCommit,
+  scale = 1,
+  digits = 2,
+  className,
+  ...rest
+}: {
+  value: number;
+  onCommit: (v: number) => void;
+  scale?: number;
+  digits?: number;
+  className?: string;
+} & Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">) {
+  const show = useCallback((v: number) => String(Number((v / scale).toFixed(digits))), [scale, digits]);
+  const [text, setText] = useState(show(value));
+  useEffect(() => setText(show(value)), [value, show]);
+  const commit = () => {
+    const n = Number(text.replace(/,/g, ""));
+    if (Number.isFinite(n) && n * scale !== value) onCommit(n * scale);
+    else setText(show(value));
+  };
   return (
-    <p className="mt-1.5 flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
-      <Info className="mt-[2px] h-3 w-3 shrink-0 opacity-70" />
-      <span>{children}</span>
-    </p>
+    <input
+      inputMode="decimal"
+      className={cn(inputCls, className)}
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+      {...rest}
+    />
   );
 }
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
-    <label className="block space-y-1.5">
-      <span className="block text-xs text-muted-foreground">{label}</span>
+    <label className="block space-y-1">
+      <span className="text-xs font-medium">{label}</span>
       {children}
-      {hint && <span className="block text-xs text-muted-foreground/80">{hint}</span>}
+      {hint && <span className="block text-[11px] text-muted-foreground">{hint}</span>}
     </label>
   );
 }
 
-// ── 建计划 ───────────────────────────────────────────────────────────────────
-
-function Create({ onCreated }: { onCreated: (plan: PlanData) => void }) {
-  const [symbol, setSymbol] = useState("0700");
-  const [market, setMarket] = useState("hk");
-  const [name, setName] = useState("");
-  const [total, setTotal] = useState(3_000_000);
-  const [years, setYears] = useState(5);
-  const [multiple, setMultiple] = useState(2);
-  const [thesis, setThesis] = useState("");
-  const [months, setMonths] = useState(12);
-  const [calendarPct, setCalendarPct] = useState(40);
-  const [pricePct, setPricePct] = useState(30);
-  const [priceBelow, setPriceBelow] = useState(300);
-  const [signalLabel, setSignalLabel] = useState("");
-  const [falsifiers, setFalsifiers] = useState<string[]>([""]);
-  const [takeProfits, setTakeProfits] = useState<string[]>([""]);
-  const [feasibility, setFeasibility] = useState<PlanFeasibility | null>(null);
-  // 推导出来的默认值连同出处一起留着,好在每个字段旁边说明它从哪来。
-  const [why, setWhy] = useState<PlanSuggestion | null>(null);
-  // 用户动过的字段不再被二次推导覆盖——那是他的判断,不该被数据冲掉。
-  const [touched, setTouched] = useState<Set<string>>(new Set());
-  const touch = (key: string) => setTouched((prev) => new Set(prev).add(key));
-  const [checking, setChecking] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  const signalPct = Math.max(0, 100 - calendarPct - pricePct);
-  const amounts = {
-    calendar: Math.round((total * calendarPct) / 100),
-    price: Math.round((total * pricePct) / 100),
-    signal: total - Math.round((total * calendarPct) / 100) - Math.round((total * pricePct) / 100),
-  };
-
-  const check = async () => {
-    setChecking(true);
-    try {
-      const data = await api.getPlanFeasibility({
-        symbol, market, target_multiple: multiple, years,
-      });
-      setFeasibility(data);
-      setWhy(data.suggestion);
-
-      // 只填用户没动过的字段。他改过的数字代表他的判断,数据不该覆盖它。
-      const s = data.suggestion;
-      if (!touched.has("months")) setMonths(s.months.value);
-      if (!touched.has("priceBelow")) setPriceBelow(s.price_below.value);
-      if (!touched.has("split")) {
-        setCalendarPct(s.split.calendar);
-        setPricePct(s.split.price);
-      }
-      if (!touched.has("falsifiers") && s.falsifiers.length) {
-        // 接在用户已写的后面,不动他写过的东西。
-        setFalsifiers((prev) => [
-          ...prev.filter((f) => f.trim()), ...s.falsifiers.map((f) => f.text),
-        ]);
-      }
-      if (!touched.has("takeProfits")) {
-        setTakeProfits((prev) => [
-          ...prev.filter((t) => t.trim()), s.take_profit.text,
-        ]);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "分析失败");
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  const save = async () => {
-    const tranches: PlanTrancheSpec[] = [];
-    if (amounts.calendar > 0) {
-      tranches.push({ kind: "calendar", label: `底仓分 ${months} 个月买入`,
-                      amount: amounts.calendar, months });
-    }
-    if (amounts.price > 0) {
-      tranches.push({ kind: "price", label: `跌到 ${priceBelow}`, amount: amounts.price,
-                      metric: "price", below: priceBelow });
-    }
-    if (amounts.signal > 0) {
-      tranches.push({ kind: "signal", label: signalLabel || "等基本面拐点信号",
-                      amount: amounts.signal });
-    }
-    setSaving(true);
-    try {
-      onCreated(await api.createPlan({
-        symbol, market, name: name || symbol, total_amount: total, years,
-        target_multiple: multiple, start_date: "", thesis,
-        tranches,
-        falsifiers: falsifiers.filter((f) => f.trim()),
-        take_profits: takeProfits.filter((t) => t.trim()),
-      }));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存失败");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const list = (items: string[], set: (v: string[]) => void, placeholder: string) => (
-    <div className="space-y-2">
-      {items.map((value, i) => (
-        <div key={i} className="flex gap-2">
-          <input
-            className={inputCls}
-            value={value}
-            placeholder={placeholder}
-            onChange={(e) => set(items.map((v, j) => (j === i ? e.target.value : v)))}
-          />
-          {items.length > 1 && (
-            <button
-              type="button"
-              onClick={() => set(items.filter((_, j) => j !== i))}
-              className="shrink-0 rounded-lg border px-2 text-muted-foreground transition hover:text-foreground"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-      ))}
-      <button
-        type="button"
-        onClick={() => set([...items, ""])}
-        className="inline-flex items-center gap-1 text-xs text-muted-foreground transition hover:text-foreground"
-      >
-        <Plus className="h-3 w-3" />再加一条
-      </button>
-    </div>
-  );
-
+function Stat({ label, value, hint, tone }: { label: string; value: string; hint?: string; tone?: "bad" | "good" }) {
   return (
-    <div className="space-y-6">
-      <div className="grid gap-4 rounded-2xl border bg-card p-5 sm:grid-cols-2">
-        <Field label="股票代码">
-          <input className={inputCls} value={symbol} onChange={(e) => setSymbol(e.target.value)} />
-        </Field>
-        <Field label="市场">
-          <select className={inputCls} value={market} onChange={(e) => setMarket(e.target.value)}>
-            <option value="hk">港股</option>
-            <option value="us">美股</option>
-            <option value="cn">A 股</option>
-          </select>
-        </Field>
-        <Field label="名称(可留空)">
-          <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)}
-                 placeholder="腾讯控股" />
-        </Field>
-        <Field label="总投入">
-          <input className={inputCls} type="number" value={total}
-                 onChange={(e) => setTotal(Number(e.target.value))} />
-        </Field>
-        <Field label="年限">
-          <input className={inputCls} type="number" value={years}
-                 onChange={(e) => setYears(Number(e.target.value))} />
-        </Field>
-        <Field label="目标倍数" hint="2 = 翻倍">
-          <input className={inputCls} type="number" step="0.1" value={multiple}
-                 onChange={(e) => setMultiple(Number(e.target.value))} />
-        </Field>
-      </div>
-
-      <button
-        type="button"
-        onClick={check}
-        disabled={checking}
-        className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2.5 text-sm font-medium text-primary transition hover:bg-primary/15 disabled:opacity-50 sm:w-auto"
+    <div className="rounded-2xl border bg-card p-4">
+      <p className="text-[11px] text-muted-foreground">{label}</p>
+      <p
+        className={cn(
+          "mt-1 text-xl font-semibold tracking-tight",
+          tone === "bad" && "text-red-600 dark:text-red-400",
+          tone === "good" && "text-primary",
+        )}
       >
-        {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <Target className="h-4 w-4" />}
-        {why ? "按最新行情重新推算" : "分析这只股票,并据此填好下面的计划"}
-      </button>
-
-      {feasibility && <Feasibility data={feasibility} />}
-
-      <div className="space-y-4 rounded-2xl border bg-card p-5">
-        <div>
-          <h2 className="text-[15px] font-medium">买入逻辑</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            用自己的话写清楚你为什么买。没有它,后面就没有任何东西可以被推翻。
-          </p>
-        </div>
-        <textarea
-          className={cn(inputCls, "min-h-[80px] resize-y")}
-          value={thesis}
-          onChange={(e) => setThesis(e.target.value)}
-          placeholder="例:核心业务每年增长 8-10%;资本开支下降后自由现金流转正,估值有修复空间;回购恢复"
-        />
-      </div>
-
-      <div className="space-y-4 rounded-2xl border bg-card p-5">
-        <div>
-          <h2 className="text-[15px] font-medium">资金怎么分</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            全压在第一批,跌下去就没有子弹;全压在后两批,涨上去就踏空。
-          </p>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Field label={`日历批 ${calendarPct}% · ${money(amounts.calendar)}`} hint="到日子就买,不看价格">
-            <input type="range" min={0} max={100} step={5} value={calendarPct}
-                   onChange={(e) => setCalendarPct(Number(e.target.value))} className="w-full" />
-          </Field>
-          <Field label={`价格批 ${pricePct}% · ${money(amounts.price)}`} hint="跌到位才买">
-            <input type="range" min={0} max={100} step={5} value={pricePct}
-                   onChange={(e) => setPricePct(Number(e.target.value))} className="w-full" />
-          </Field>
-          <Field label={`信号批 ${signalPct}% · ${money(amounts.signal)}`} hint="等基本面拐点">
-            <div className="pt-2 text-xs text-muted-foreground">剩余自动分配</div>
-          </Field>
-        </div>
-
-        {why && <Why>{why.split.reason}</Why>}
-
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="日历批分几个月">
-            <input className={inputCls} type="number" value={months}
-                   onChange={(e) => { touch("months"); setMonths(Number(e.target.value)); }} />
-            {why && <Why>{why.months.reason}</Why>}
-          </Field>
-          <Field label="价格批触发价">
-            <input className={inputCls} type="number" value={priceBelow}
-                   onChange={(e) => { touch("priceBelow"); setPriceBelow(Number(e.target.value)); }} />
-            {why && <Why>{why.price_below.reason}</Why>}
-          </Field>
-          <Field label="信号批的条件">
-            <input className={inputCls} value={signalLabel}
-                   onChange={(e) => setSignalLabel(e.target.value)}
-                   placeholder="资本开支环比下降且回购恢复" />
-          </Field>
-        </div>
-      </div>
-
-      <div className="space-y-4 rounded-2xl border bg-card p-5">
-        <div>
-          <h2 className="text-[15px] font-medium">什么情况算我判断错了</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            买入之前写下来。任何一条出现,系统会把它顶到最前面,盖过所有加仓指令。
-          </p>
-        </div>
-        {list(falsifiers, (v) => { touch("falsifiers"); setFalsifiers(v); },
-              "例:2028 年资本开支仍未下降")}
-        {why?.falsifiers.map((f) => <Why key={f.text}>{f.reason}</Why>)}
-      </div>
-
-      <div className="space-y-4 rounded-2xl border bg-card p-5">
-        <div>
-          <h2 className="text-[15px] font-medium">什么时候开始卖</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            同样提前定好。目的不是卖在最高点,是把一部分利润真正落袋。
-          </p>
-        </div>
-        {list(takeProfits, (v) => { touch("takeProfits"); setTakeProfits(v); },
-              "例:估值回到 18 倍以上,每涨一段卖 10%")}
-        {why && <Why>{why.take_profit.reason}</Why>}
-      </div>
-
-      <button
-        type="button"
-        onClick={save}
-        disabled={saving || !thesis.trim()}
-        className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-5 py-3 text-[15px] font-medium text-primary-foreground transition hover:opacity-90 disabled:opacity-50 sm:w-auto"
-      >
-        {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <ClipboardList className="h-4 w-4" />}
-        {thesis.trim() ? "定稿这份计划" : "先写下买入逻辑"}
-      </button>
-      <p className="text-xs text-muted-foreground">
-        定稿后规则不可修改,只能作废重来——真正需要纪律的时刻,正是最想把线往下挪的时刻。
+        {value}
       </p>
+      {hint && <p className="mt-1 text-[11px] leading-4 text-muted-foreground">{hint}</p>}
     </div>
   );
 }
 
-// ── 计划详情 ─────────────────────────────────────────────────────────────────
+function Empty({ children }: { children: React.ReactNode }) {
+  return <p className="rounded-2xl border border-dashed p-6 text-center text-sm text-muted-foreground">{children}</p>;
+}
 
-function Detail({ plan, onChange, onBack }: {
-  plan: PlanData; onChange: (p: PlanData) => void; onBack: () => void;
+function LevelChip({ level }: { level: Level }) {
+  const m = LEVEL_META[level];
+  return <span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium", m.cls)}>{m.label}</span>;
+}
+
+// ── 总览 ────────────────────────────────────────────────────────────────────
+
+function SleeveBars({ sum }: { sum: Summary }) {
+  return (
+    <div className="space-y-4">
+      {sum.sleeves.map((sl) => {
+        const over = sl.offRange > 0;
+        const under = sl.offRange < 0;
+        return (
+          <div key={sl.key} className="space-y-1.5">
+            <div className="flex items-baseline justify-between gap-2 text-sm">
+              <span className="font-medium">{sl.label}</span>
+              <span className="text-xs text-muted-foreground">
+                <b className={cn("text-foreground", over && "text-red-600 dark:text-red-400", under && "text-amber-600 dark:text-amber-400")}>
+                  {fmtPct(sl.pct)}
+                </b>{" "}
+                · 目标 {fmtPct(sl.target.min)}–{fmtPct(sl.target.max)} · {fmtWan(sl.amount)}
+              </span>
+            </div>
+            <div className="relative h-2.5 overflow-hidden rounded-full bg-muted">
+              <div
+                className="absolute inset-y-0 bg-primary/20"
+                style={{ left: `${sl.target.min * 100}%`, width: `${(sl.target.max - sl.target.min) * 100}%` }}
+                aria-hidden
+              />
+              <div
+                className={cn("absolute inset-y-0 left-0 rounded-full", over ? "bg-red-500" : under ? "bg-amber-500" : "bg-primary")}
+                style={{ width: `${Math.min(100, sl.pct * 100)}%` }}
+              />
+            </div>
+            {sl.offRange !== 0 && (
+              <p className="text-[11px] text-muted-foreground">
+                {over ? `超出上限约 ${fmtWan(sl.offRange)}` : `低于下限约 ${fmtWan(-sl.offRange)}`}
+              </p>
+            )}
+          </div>
+        );
+      })}
+      <p className="text-[11px] text-muted-foreground">浅色区间是目标范围。股债混合产品按股票占比拆到对应类别。</p>
+    </div>
+  );
+}
+
+function GroupBars({ title, groups, limit = 8 }: { title: string; groups: Summary["themes"]; limit?: number }) {
+  const shown = groups.slice(0, limit);
+  const rest = groups.slice(limit);
+  const restAmt = rest.reduce((t, g) => t + g.amount, 0);
+  const restPct = rest.reduce((t, g) => t + g.pct, 0);
+  const max = Math.max(...shown.map((g) => g.pct), 0.0001);
+  return (
+    <div className={card}>
+      <p className="mb-3 text-sm font-medium">{title}</p>
+      <div className="space-y-2">
+        {shown.map((g) => (
+          <div key={g.key} className="grid grid-cols-[minmax(0,7rem)_1fr_auto] items-center gap-2 text-xs sm:grid-cols-[minmax(0,9rem)_1fr_auto]">
+            <span className="truncate" title={g.key}>
+              {g.key}
+            </span>
+            <div className="h-2 overflow-hidden rounded-full bg-muted">
+              <div className="h-full rounded-full bg-primary/70" style={{ width: `${(g.pct / max) * 100}%` }} />
+            </div>
+            <span className="w-24 text-right tabular-nums text-muted-foreground">
+              {fmtPct(g.pct)} · {fmtWan(g.amount)}
+            </span>
+          </div>
+        ))}
+        {rest.length > 0 && (
+          <p className="pt-1 text-[11px] text-muted-foreground">
+            其余 {rest.length} 项合计 {fmtPct(restPct)} · {fmtWan(restAmt)}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ActionRow({ a, onDone, onSkip, onDelete }: { a: PlanAction; onDone?: () => void; onSkip?: () => void; onDelete?: () => void }) {
+  const done = a.status !== "todo";
+  return (
+    <div className="flex items-start gap-3 py-2.5">
+      <button
+        type="button"
+        aria-label={done ? "已完成" : "标记完成"}
+        disabled={done}
+        onClick={onDone}
+        className={cn(
+          "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border transition",
+          done ? "border-primary bg-primary text-primary-foreground" : "hover:border-primary",
+        )}
+      >
+        {a.status === "done" && <Check className="h-3.5 w-3.5" />}
+        {a.status === "skipped" && <SkipForward className="h-3 w-3" />}
+      </button>
+      <div className="min-w-0 flex-1">
+        <p className={cn("text-sm", done && "text-muted-foreground line-through")}>{a.title}</p>
+        <p className="mt-0.5 text-[11px] text-muted-foreground">
+          {a.due}
+          {a.recur !== "none" && ` · ${RECUR_LABEL[a.recur]}`}
+          {a.amount ? ` · ${fmtWan(a.amount)}` : ""}
+          {a.detail ? ` · ${a.detail}` : ""}
+        </p>
+      </div>
+      {!done && onSkip && (
+        <button type="button" className={btnGhost} onClick={onSkip} title="跳过">
+          <SkipForward className="h-3.5 w-3.5" />
+        </button>
+      )}
+      {onDelete && (
+        <button type="button" className={btnGhost} onClick={onDelete} title="删除">
+          <Trash2 className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function OverviewPanel({
+  plan,
+  sum,
+  advice,
+  today,
+  onDone,
+  goTab,
+}: {
+  plan: PlanDoc;
+  sum: Summary;
+  advice: Suggestion[];
+  today: string;
+  onDone: (id: string) => void;
+  goTab: (t: Tab) => void;
 }) {
-  const h = plan.today.headline;
-  const executed = new Set(plan.executed.map((e) => e.index));
+  const buckets = bucketActions(plan.actions, today);
+  const due = [...buckets.overdue, ...buckets.thisMonth];
+  const top = advice.filter((s) => s.level !== "info").slice(0, 3);
+  const s = plan.settings;
 
-  const call = async (fn: () => Promise<PlanData>) => {
-    try {
-      onChange(await fn());
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "操作失败");
-    }
+  if (plan.holdings.length === 0)
+    return (
+      <Empty>
+        还没有持仓。到「持仓」里添加,或者在「设置」里导入一份 JSON。
+      </Empty>
+    );
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="总资产" value={fmtWan(sum.total)} hint={`${plan.holdings.length} 项持仓`} />
+        <Stat
+          label="当前提取率"
+          value={fmtPct(sum.withdrawalNow)}
+          hint={sum.fiGap > 0 ? `离财务自由线还差 ${fmtWan(sum.fiGap)}` : `已超过财务自由线 ${fmtWan(-sum.fiGap)}`}
+          tone={sum.withdrawalNow > s.withdrawalRate ? "bad" : "good"}
+        />
+        <Stat
+          label="生活费桶"
+          value={`${sum.reserveYears.toFixed(1)} 年`}
+          hint={`目标 ${s.reserveYears} 年开支`}
+          tone={sum.reserveYears < s.reserveYears ? "bad" : undefined}
+        />
+        <Stat
+          label="压力测试"
+          value={`-${fmtPct(sum.stress.lossPct)}`}
+          hint={`约亏 ${fmtWan(sum.stress.loss)},提取率升到 ${fmtPct(sum.stress.withdrawalAfter)}`}
+          tone={sum.stress.lossPct > s.maxDrawdown ? "bad" : undefined}
+        />
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <div className={card}>
+          <div className="mb-3 flex items-center justify-between">
+            <p className="text-sm font-medium">本月要做</p>
+            <button type="button" className={btnGhost} onClick={() => goTab("actions")}>
+              全部行动 →
+            </button>
+          </div>
+          {due.length === 0 ? (
+            <p className="text-sm text-muted-foreground">本月没有待办。</p>
+          ) : (
+            <div className="divide-y">
+              {due.slice(0, 6).map((a) => (
+                <ActionRow key={a.id} a={a} onDone={() => onDone(a.id)} />
+              ))}
+            </div>
+          )}
+        </div>
+        <div className={card}>
+          <div className="mb-3 flex items-center justify-between">
+            <p className="text-sm font-medium">重点建议</p>
+            <button type="button" className={btnGhost} onClick={() => goTab("advice")}>
+              全部建议 →
+            </button>
+          </div>
+          {top.length === 0 ? (
+            <p className="text-sm text-muted-foreground">没有需要处理的问题。</p>
+          ) : (
+            <ul className="space-y-3">
+              {top.map((sg) => (
+                <li key={sg.id} className="flex gap-2 text-sm">
+                  <LevelChip level={sg.level} />
+                  <span>{sg.title}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+
+      <div className={card}>
+        <p className="mb-4 text-sm font-medium">配置 vs 目标</p>
+        <SleeveBars sum={sum} />
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <GroupBars title="按投资方向" groups={sum.themes} />
+        <GroupBars title="按平台" groups={sum.platforms} />
+      </div>
+    </div>
+  );
+}
+
+// ── 持仓 ────────────────────────────────────────────────────────────────────
+
+function emptyHolding(today: string): Holding {
+  return {
+    id: newId("h"),
+    platform: "",
+    name: "",
+    theme: "",
+    kind: "equity",
+    region: "cn",
+    single: false,
+    currency: "CNY",
+    value: 0,
+    pnl: null,
+    updatedAt: today,
+  };
+}
+
+function HoldingForm({
+  initial,
+  platforms,
+  themes,
+  onSave,
+  onCancel,
+}: {
+  initial: Holding;
+  platforms: string[];
+  themes: string[];
+  onSave: (h: Holding) => void;
+  onCancel: () => void;
+}) {
+  const [h, setH] = useState<Holding>(initial);
+  const set = <K extends keyof Holding>(k: K, v: Holding[K]) => setH((p) => ({ ...p, [k]: v }));
+  const valid = h.name.trim() && h.platform.trim() && h.value >= 0;
+  return (
+    <div className={cn(card, "space-y-4")}>
+      <datalist id="plan-platforms">
+        {platforms.map((p) => (
+          <option key={p} value={p} />
+        ))}
+      </datalist>
+      <datalist id="plan-themes">
+        {themes.map((t) => (
+          <option key={t} value={t} />
+        ))}
+      </datalist>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="名称">
+          <input className={inputCls} value={h.name} onChange={(e) => set("name", e.target.value)} placeholder="基金或股票名称" />
+        </Field>
+        <Field label="代码(可选)">
+          <input className={inputCls} value={h.code ?? ""} onChange={(e) => set("code", e.target.value)} placeholder="013308" />
+        </Field>
+        <Field label="平台">
+          <input className={inputCls} list="plan-platforms" value={h.platform} onChange={(e) => set("platform", e.target.value)} placeholder="国内证券账户" />
+        </Field>
+        <Field label="投资方向" hint="同一方向的不同产品会合并统计">
+          <input className={inputCls} list="plan-themes" value={h.theme} onChange={(e) => set("theme", e.target.value)} placeholder="恒生科技" />
+        </Field>
+        <Field label="类型">
+          <select className={inputCls} value={h.kind} onChange={(e) => set("kind", e.target.value as AssetKind)}>
+            {(Object.keys(KIND_LABEL) as AssetKind[]).map((k) => (
+              <option key={k} value={k}>
+                {KIND_LABEL[k]}
+              </option>
+            ))}
+          </select>
+        </Field>
+        {(h.kind === "equity" || h.kind === "mixed") && (
+          <Field label="股票部分的地区">
+            <select className={inputCls} value={h.region} onChange={(e) => set("region", e.target.value as Holding["region"])}>
+              <option value="cn">中国 / 港股</option>
+              <option value="global">全球(中国以外)</option>
+            </select>
+          </Field>
+        )}
+        {h.kind === "mixed" && (
+          <Field label="股票占比(%)">
+            <NumInput value={h.equityShare ?? 0.5} scale={0.01} digits={1} onCommit={(v) => set("equityShare", v)} />
+          </Field>
+        )}
+        {h.kind === "equity" && (
+          <label className="flex items-center gap-2 self-end pb-2 text-sm">
+            <input type="checkbox" checked={h.single} onChange={(e) => set("single", e.target.checked)} />
+            单只股票
+          </label>
+        )}
+        <Field label="币种">
+          <select className={inputCls} value={h.currency} onChange={(e) => set("currency", e.target.value as Currency)}>
+            {CURRENCIES.map((c) => (
+              <option key={c}>{c}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label={`市值(${h.currency})`}>
+          <NumInput value={h.value} onCommit={(v) => set("value", v)} />
+        </Field>
+        <Field label={`持有盈亏(${h.currency},可选)`}>
+          <NumInput value={h.pnl ?? 0} onCommit={(v) => set("pnl", v)} />
+        </Field>
+        <Field label="到期日(可选)" hint="逆回购、定期等,到期前 30 天提醒">
+          <input type="date" className={inputCls} value={h.maturity ?? ""} onChange={(e) => set("maturity", e.target.value || undefined)} />
+        </Field>
+      </div>
+      <Field label="备注(可选)">
+        <input className={inputCls} value={h.note ?? ""} onChange={(e) => set("note", e.target.value)} />
+      </Field>
+      <div className="flex gap-2">
+        <button type="button" className={btnPrimary} disabled={!valid} onClick={() => onSave({ ...h, theme: h.theme.trim() || h.name.trim() })}>
+          保存
+        </button>
+        <button type="button" className="rounded-xl px-4 py-2 text-sm text-muted-foreground hover:text-foreground" onClick={onCancel}>
+          取消
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function HoldingsPanel({ plan, sum, update, today }: { plan: PlanDoc; sum: Summary; update: Updater; today: string }) {
+  const [editing, setEditing] = useState<Holding | null>(null);
+  const s = plan.settings;
+  const platforms = useMemo(() => [...new Set(plan.holdings.map((h) => h.platform).filter(Boolean))], [plan.holdings]);
+  const themes = useMemo(() => [...new Set(plan.holdings.map((h) => h.theme).filter(Boolean))], [plan.holdings]);
+
+  const save = (h: Holding) => {
+    update((p) => {
+      const exists = p.holdings.some((x) => x.id === h.id);
+      const next = { ...h, updatedAt: today };
+      return { ...p, holdings: exists ? p.holdings.map((x) => (x.id === h.id ? next : x)) : [...p.holdings, next] };
+    });
+    setEditing(null);
+  };
+  const setValue = (id: string, value: number) =>
+    update((p) => ({ ...p, holdings: p.holdings.map((x) => (x.id === id ? { ...x, value, updatedAt: today } : x)) }));
+  const remove = (h: Holding) => {
+    if (!window.confirm(`删除「${h.name}」?`)) return;
+    update((p) => ({ ...p, holdings: p.holdings.filter((x) => x.id !== h.id) }));
+  };
+  const touchAll = () => update((p) => ({ ...p, holdings: p.holdings.map((x) => ({ ...x, updatedAt: today })) }));
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={btnPrimary} onClick={() => setEditing(emptyHolding(today))}>
+          <Plus className="h-4 w-4" /> 添加持仓
+        </button>
+        {plan.holdings.length > 0 && (
+          <button type="button" className={cn(btnGhost, "border px-3 py-2")} onClick={touchAll} title="市值都已核对,把更新日期设为今天">
+            <Check className="h-3.5 w-3.5" /> 全部标记为今天已核对
+          </button>
+        )}
+        <span className="text-xs text-muted-foreground">直接改表格里的市值,回车保存,更新日期会自动变成今天。</span>
+      </div>
+
+      {editing && (
+        <HoldingForm
+          key={editing.id}
+          initial={editing}
+          platforms={platforms}
+          themes={themes}
+          onSave={save}
+          onCancel={() => setEditing(null)}
+        />
+      )}
+
+      {plan.holdings.length === 0 && !editing && <Empty>还没有持仓。</Empty>}
+
+      {sum.platforms.map((pf) => {
+        const items = plan.holdings
+          .filter((h) => (h.platform || "未分类") === pf.key)
+          .sort((a, b) => toCny(b, s) - toCny(a, s));
+        return (
+          <div key={pf.key} className="overflow-hidden rounded-2xl border bg-card">
+            <div className="flex items-baseline justify-between gap-2 border-b px-4 py-3">
+              <p className="text-sm font-medium">{pf.key}</p>
+              <p className="text-xs text-muted-foreground">
+                {fmtWan(pf.amount)} · {fmtPct(pf.pct)}
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[640px] text-sm">
+                <thead className="text-left text-[11px] text-muted-foreground">
+                  <tr>
+                    <th className="px-4 py-2 font-normal">名称</th>
+                    <th className="px-2 py-2 font-normal">方向 / 类型</th>
+                    <th className="px-2 py-2 text-right font-normal">市值(原币)</th>
+                    <th className="px-2 py-2 text-right font-normal">人民币</th>
+                    <th className="px-2 py-2 text-right font-normal">占比</th>
+                    <th className="px-2 py-2 font-normal">更新</th>
+                    <th className="px-2 py-2" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {items.map((h) => {
+                    const cny = toCny(h, s);
+                    const stale = !h.updatedAt || h.updatedAt < ymd(new Date(Date.now() - 30 * 86_400_000));
+                    return (
+                      <tr key={h.id} className="align-middle">
+                        <td className="px-4 py-2">
+                          <p className="max-w-[16rem] truncate" title={h.name}>
+                            {h.name}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {h.code}
+                            {h.maturity ? ` · 到期 ${h.maturity}` : ""}
+                            {h.pnl ? ` · 盈亏 ${fmtMoney(h.pnl)}` : ""}
+                          </p>
+                        </td>
+                        <td className="px-2 py-2 text-xs text-muted-foreground">
+                          {h.theme}
+                          <br />
+                          {KIND_LABEL[h.kind]}
+                          {h.single ? " · 个股" : ""}
+                          {h.kind !== "cash" && h.kind !== "bond" ? ` · ${h.region === "global" ? "全球" : "中国"}` : ""}
+                        </td>
+                        <td className="px-2 py-2">
+                          <div className="flex items-center justify-end gap-1">
+                            <NumInput className="w-32 py-1 text-right text-xs tabular-nums" value={h.value} onCommit={(v) => setValue(h.id, v)} aria-label={`${h.name} 市值`} />
+                            <span className="w-8 text-[11px] text-muted-foreground">{h.currency}</span>
+                          </div>
+                        </td>
+                        <td className="px-2 py-2 text-right tabular-nums">{fmtMoney(cny)}</td>
+                        <td className="px-2 py-2 text-right tabular-nums text-muted-foreground">{fmtPct(sum.total ? cny / sum.total : 0)}</td>
+                        <td className={cn("px-2 py-2 text-[11px] text-muted-foreground", stale && "text-amber-600 dark:text-amber-400")}>{h.updatedAt || "—"}</td>
+                        <td className="px-2 py-2">
+                          <div className="flex justify-end">
+                            <button type="button" className={btnGhost} onClick={() => setEditing(h)} aria-label="编辑">
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button type="button" className={btnGhost} onClick={() => remove(h)} aria-label="删除">
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ── 建议 ────────────────────────────────────────────────────────────────────
+
+function AdvicePanel({ plan, advice, update, today }: { plan: PlanDoc; advice: Suggestion[]; update: Updater; today: string }) {
+  const [note, setNote] = useState("");
+  const added = new Set(plan.actions.map((a) => a.sourceId).filter(Boolean));
+
+  const addBatch = (sg: Suggestion) => {
+    if (!sg.batch) return;
+    const acts = batchActions(sg.batch.title, sg.batch.total, sg.batch.months, today, sg.id);
+    update((p) => ({ ...p, actions: [...p.actions, ...acts] }));
+  };
+  const addNote = () => {
+    if (!note.trim()) return;
+    update((p) => ({ ...p, notes: [{ id: newId("n"), date: today, text: note.trim() }, ...p.notes] }));
+    setNote("");
   };
 
   return (
     <div className="space-y-6">
-      <button type="button" onClick={onBack}
-              className="text-xs text-muted-foreground transition hover:text-foreground">
-        ← 所有计划
-      </button>
+      <div className="space-y-3">
+        <p className="text-xs text-muted-foreground">
+          建议由规则从你的持仓和「设置」里的参数算出来,改了持仓会自动更新。每条最多给一个动作:加入行动清单后会按月拆成几次。
+        </p>
+        {advice.length === 0 && <Empty>添加持仓后,这里会出现建议。</Empty>}
+        {advice.map((sg) => {
+          const Icon = LEVEL_META[sg.level].icon;
+          return (
+            <div key={sg.id} className={cn(card, "flex gap-3")}>
+              <Icon className={cn("mt-0.5 h-4 w-4 shrink-0", sg.level === "high" ? "text-red-500" : sg.level === "medium" ? "text-amber-500" : "text-muted-foreground")} />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <LevelChip level={sg.level} />
+                  <p className="text-sm font-medium">{sg.title}</p>
+                </div>
+                <p className="text-sm leading-relaxed text-muted-foreground">{sg.detail}</p>
+                {sg.batch && (
+                  <button
+                    type="button"
+                    className={cn(btnGhost, "mt-1 border px-3 py-1.5")}
+                    disabled={added.has(sg.id)}
+                    onClick={() => addBatch(sg)}
+                  >
+                    <ListTodo className="h-3.5 w-3.5" />
+                    {added.has(sg.id)
+                      ? "已加入行动清单"
+                      : `加入行动清单:${sg.batch.months} 个月,每月约 ${fmtWan(sg.batch.total / sg.batch.months)}`}
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
 
-      <div className={cn("space-y-3 rounded-2xl border p-5", HEADLINE_TONE[h.kind] || "bg-card")}>
-        <div className="flex items-start gap-3">
-          {h.kind === "falsified" && <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-destructive" />}
-          {h.kind === "take_profit" && <TrendingDown className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />}
-          {h.kind === "hold" && <Check className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />}
-          {(h.kind === "trigger_met" || h.kind === "instalment_due") &&
-            <ArrowRight className="mt-0.5 h-5 w-5 shrink-0 text-primary" />}
-          <div className="min-w-0">
-            <p className="text-[17px] font-semibold">{h.title}</p>
-            <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{h.detail}</p>
-          </div>
-        </div>
-        {h.items.length > 0 && (
-          <ul className="space-y-1 pl-8">
-            {h.items.map((item) => (
-              <li key={item} className="text-sm tabular-nums">· {item}</li>
+      <div className={cn(card, "space-y-3")}>
+        <p className="text-sm font-medium">投资笔记</p>
+        <p className="text-xs text-muted-foreground">记下判断、顾问的意见、为什么这样调仓。复盘时回来看当初是怎么想的。</p>
+        <textarea className={cn(inputCls, "min-h-[80px]")} value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如:恒生科技上限定在 30%,不再越跌越补。" />
+        <button type="button" className={btnPrimary} disabled={!note.trim()} onClick={addNote}>
+          <Plus className="h-4 w-4" /> 添加笔记
+        </button>
+        {plan.notes.length > 0 && (
+          <ul className="divide-y">
+            {plan.notes.map((n) => (
+              <li key={n.id} className="flex gap-3 py-3">
+                <span className="shrink-0 text-[11px] text-muted-foreground">{n.date}</span>
+                <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm">{n.text}</p>
+                <button
+                  type="button"
+                  className={btnGhost}
+                  aria-label="删除笔记"
+                  onClick={() => update((p) => ({ ...p, notes: p.notes.filter((x) => x.id !== n.id) }))}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </li>
             ))}
           </ul>
         )}
       </div>
+    </div>
+  );
+}
 
-      <div className="grid grid-cols-3 gap-3">
-        {[
-          { label: "已投入", value: money(plan.invested) },
-          { label: "剩余", value: money(plan.remaining) },
-          { label: "现价", value: plan.readings.price ? plan.readings.price.toFixed(2) : "—" },
-        ].map((row) => (
-          <div key={row.label} className="rounded-2xl border bg-card p-4">
-            <p className="text-xs text-muted-foreground">{row.label}</p>
-            <p className="mt-1 text-xl font-semibold tabular-nums">{row.value}</p>
-          </div>
-        ))}
-      </div>
+// ── 行动 ────────────────────────────────────────────────────────────────────
 
-      {plan.share_of_assets && (
-        <p className="rounded-xl border border-dashed px-4 py-3 text-sm leading-relaxed text-muted-foreground">
-          这笔 {(plan.total_amount / 10_000).toFixed(0)} 万是你全部资产的{" "}
-          <span className="font-medium text-foreground">
-            {(plan.share_of_assets.weight * 100).toFixed(1)}%
-          </span>
-          (总资产 {(plan.share_of_assets.total_assets / 10_000).toFixed(0)} 万,
-          截至 {plan.share_of_assets.as_of})。同样一次大回撤,压上多少身家决定了
-          它是学费还是别的东西。
+function ActionsPanel({ plan, update, today }: { plan: PlanDoc; update: Updater; today: string }) {
+  const [title, setTitle] = useState("");
+  const [due, setDue] = useState(today);
+  const [amount, setAmount] = useState(0);
+  const [recur, setRecur] = useState<Recur>("none");
+  const [batch, setBatch] = useState({ title: "", total: 0, months: plan.settings.batchMonths, start: today });
+  const [showDone, setShowDone] = useState(false);
+  const b = bucketActions(plan.actions, today);
+
+  const add = () => {
+    if (!title.trim()) return;
+    const a: PlanAction = { id: newId("a"), title: title.trim(), due, status: "todo", amount: amount || null, recur };
+    update((p) => ({ ...p, actions: [...p.actions, a] }));
+    setTitle("");
+    setAmount(0);
+  };
+  const addBatch = () => {
+    if (!batch.title.trim() || batch.total <= 0) return;
+    update((p) => ({ ...p, actions: [...p.actions, ...batchActions(batch.title.trim(), batch.total, batch.months, batch.start)] }));
+    setBatch((x) => ({ ...x, title: "", total: 0 }));
+  };
+  const finish = (id: string, status: "done" | "skipped") => update((p) => ({ ...p, actions: completeAction(p.actions, id, today, status) }));
+  const remove = (id: string) => update((p) => ({ ...p, actions: p.actions.filter((x) => x.id !== id) }));
+
+  const section = (label: string, list: PlanAction[], tone?: string) =>
+    list.length > 0 && (
+      <div className={card}>
+        <p className={cn("mb-1 text-sm font-medium", tone)}>
+          {label} <span className="text-xs font-normal text-muted-foreground">{list.length}</span>
         </p>
-      )}
-
-      {plan.price_error && (
-        <p className="rounded-xl border border-dashed px-4 py-3 text-sm text-muted-foreground">
-          取不到现价({plan.price_error}),价格类触发条件这次没有判断。
-        </p>
-      )}
-
-      <div className="space-y-3 rounded-2xl border bg-card p-5">
-        <h2 className="text-[15px] font-medium">买入逻辑</h2>
-        <p className="text-sm leading-relaxed text-muted-foreground">{plan.thesis}</p>
-      </div>
-
-      <div className="space-y-3 rounded-2xl border bg-card p-5">
-        <h2 className="text-[15px] font-medium">触发条件</h2>
-        <ul className="space-y-2">
-          {plan.today.triggers.map((t) => (
-            <li key={t.key} className="flex flex-wrap items-center justify-between gap-2 text-sm">
-              <span>
-                <span className={cn("mr-2 rounded-full px-2 py-0.5 text-xs",
-                  t.state === "met" && "bg-primary/15 text-primary",
-                  t.state === "waiting" && "bg-muted text-muted-foreground",
-                  t.state === "manual" && "border text-muted-foreground",
-                  t.state === "unknown" && "bg-amber-500/15 text-amber-600")}>
-                  {{ met: "已成立", waiting: "等待中", manual: "人工确认", unknown: "无读数" }[t.state]}
-                </span>
-                {t.label}
-              </span>
-              <span className="tabular-nums text-muted-foreground">
-                {money(t.amount)}
-                {t.distance_pct !== null && t.distance_pct !== undefined &&
-                  ` · 还差 ${(t.distance_pct * 100).toFixed(0)}%`}
-              </span>
-            </li>
+        <div className="divide-y">
+          {list.map((a) => (
+            <ActionRow key={a.id} a={a} onDone={() => finish(a.id, "done")} onSkip={() => finish(a.id, "skipped")} onDelete={() => remove(a.id)} />
           ))}
-        </ul>
-      </div>
-
-      <div className="space-y-3 rounded-2xl border bg-card p-5">
-        <h2 className="text-[15px] font-medium">建仓表</h2>
-        <ul className="space-y-1.5">
-          {plan.instalments.map((i) => {
-            const done = executed.has(i.index);
-            const due = i.due_date <= plan.today.today;
-            return (
-              <li key={i.index}
-                  className={cn("flex items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm",
-                    done && "bg-primary/[0.06]", !done && due && "bg-amber-500/[0.07]")}>
-                <span className="tabular-nums">
-                  第 {i.index} 笔 · {i.due_date} · {money(i.amount)}
-                </span>
-                {done ? (
-                  <button type="button"
-                          onClick={() => call(() => api.undoPlanInstalment(plan.id, i.index))}
-                          className="inline-flex items-center gap-1 text-xs text-muted-foreground transition hover:text-foreground">
-                    <Undo2 className="h-3 w-3" />已买入
-                  </button>
-                ) : (
-                  <button type="button"
-                          onClick={() => call(() => api.executePlanInstalment(plan.id, i.index))}
-                          className="rounded-lg border border-primary/40 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary transition hover:bg-primary/15">
-                    标记买入
-                  </button>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </div>
-
-      {plan.falsifiers.length > 0 && (
-        <div className="space-y-3 rounded-2xl border bg-card p-5">
-          <div>
-            <h2 className="text-[15px] font-medium">认错条件</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              勾上任何一条,它会盖过所有加仓指令。
-            </p>
-          </div>
-          <ul className="space-y-2">
-            {plan.falsifiers.map((f) => {
-              const flagged = Boolean(plan.falsifier_flags[f]);
-              return (
-                <li key={f} className="flex items-start gap-2 text-sm">
-                  <input type="checkbox" checked={flagged} className="mt-1"
-                         onChange={(e) => call(() => api.flagPlanFalsifier(plan.id, f, e.target.checked))} />
-                  <span className={cn(flagged && "font-medium text-destructive")}>{f}</span>
-                </li>
-              );
-            })}
-          </ul>
         </div>
-      )}
+      </div>
+    );
 
-      {plan.take_profits.length > 0 && (
-        <div className="space-y-2 rounded-2xl border bg-card p-5">
-          <h2 className="text-[15px] font-medium">止盈规则</h2>
-          <ul className="space-y-1 text-sm text-muted-foreground">
-            {plan.take_profits.map((t) => <li key={t}>· {t}</li>)}
-          </ul>
+  return (
+    <div className="space-y-6">
+      {plan.actions.filter((a) => a.status === "todo").length === 0 && (
+        <Empty>还没有待办。可以在「建议」里一键加入,或者在下面手动添加。</Empty>
+      )}
+      {section("已过期", b.overdue, "text-red-600 dark:text-red-400")}
+      {section("本月", b.thisMonth)}
+      {section("之后", b.later)}
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <div className={cn(card, "space-y-3")}>
+          <p className="text-sm font-medium">添加一项</p>
+          <Field label="要做什么">
+            <input className={inputCls} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="每月更新一次持仓市值" />
+          </Field>
+          <div className="grid grid-cols-3 gap-2">
+            <Field label="日期">
+              <input type="date" className={inputCls} value={due} onChange={(e) => setDue(e.target.value)} />
+            </Field>
+            <Field label="金额(万,可选)">
+              <NumInput value={amount} scale={10_000} onCommit={setAmount} />
+            </Field>
+            <Field label="重复">
+              <select className={inputCls} value={recur} onChange={(e) => setRecur(e.target.value as Recur)}>
+                {(Object.keys(RECUR_LABEL) as Recur[]).map((r) => (
+                  <option key={r} value={r}>
+                    {RECUR_LABEL[r]}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <button type="button" className={btnPrimary} disabled={!title.trim()} onClick={add}>
+            <Plus className="h-4 w-4" /> 添加
+          </button>
+        </div>
+
+        <div className={cn(card, "space-y-3")}>
+          <p className="text-sm font-medium">分批计划</p>
+          <p className="text-xs text-muted-foreground">把一笔大额调仓拆成每月一次,避免一次性买卖。</p>
+          <Field label="名称">
+            <input className={inputCls} value={batch.title} onChange={(e) => setBatch((x) => ({ ...x, title: e.target.value }))} placeholder="减持恒生科技 C 类" />
+          </Field>
+          <div className="grid grid-cols-3 gap-2">
+            <Field label="总额(万)">
+              <NumInput value={batch.total} scale={10_000} onCommit={(v) => setBatch((x) => ({ ...x, total: v }))} />
+            </Field>
+            <Field label="分几个月">
+              <NumInput value={batch.months} digits={0} onCommit={(v) => setBatch((x) => ({ ...x, months: Math.max(1, Math.round(v)) }))} />
+            </Field>
+            <Field label="第一次">
+              <input type="date" className={inputCls} value={batch.start} onChange={(e) => setBatch((x) => ({ ...x, start: e.target.value }))} />
+            </Field>
+          </div>
+          <button type="button" className={btnPrimary} disabled={!batch.title.trim() || batch.total <= 0} onClick={addBatch}>
+            <CalendarClock className="h-4 w-4" /> 生成 {batch.months} 次
+          </button>
+        </div>
+      </div>
+
+      {b.done.length > 0 && (
+        <div>
+          <button type="button" className={btnGhost} onClick={() => setShowDone((v) => !v)}>
+            {showDone ? "收起" : "显示"}已完成 / 跳过({b.done.length})
+          </button>
+          {showDone && <div className="mt-2">{section("已完成 / 跳过", b.done.slice(0, 50))}</div>}
         </div>
       )}
     </div>
   );
 }
 
-// ── 页面 ─────────────────────────────────────────────────────────────────────
+// ── 设置 ────────────────────────────────────────────────────────────────────
 
-export function Plan() {
-  const [items, setItems] = useState<PlanSummary[] | null>(null);
-  const [current, setCurrent] = useState<PlanData | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+function SettingsPanel({ plan, update }: { plan: PlanDoc; update: Updater }) {
+  const s = plan.settings;
+  const [importText, setImportText] = useState("");
+  const [importMsg, setImportMsg] = useState<string | null>(null);
+  const set = (patch: Partial<PlanDoc["settings"]>) => update((p) => ({ ...p, settings: { ...p.settings, ...patch } }));
 
-  const load = useCallback(async () => {
+  const doImport = (text: string) => {
     try {
-      setItems((await api.listPlans()).items);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载失败");
-    }
-  }, []);
-
-  useEffect(() => { void load(); }, [load]);
-
-  const open = async (id: string) => {
-    try {
-      setCurrent(await api.getPlan(id));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "打开失败");
+      const raw = JSON.parse(text);
+      const next = normalizePlan(raw);
+      if (!window.confirm(`导入 ${next.holdings.length} 项持仓、${next.actions.length} 项行动、${next.notes.length} 条笔记,会替换当前计划。继续?`)) return;
+      update(() => next);
+      setImportMsg(`已导入 ${next.holdings.length} 项持仓。`);
+      setImportText("");
+    } catch {
+      setImportMsg("不是有效的 JSON。");
     }
   };
+  const doExport = () => {
+    const blob = new Blob([JSON.stringify(plan, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `investment-plan-${ymd(new Date())}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
-  const shell = (children: React.ReactNode) => (
-    <div className="mx-auto max-w-3xl space-y-6 px-4 py-7 sm:px-6 sm:py-9">
+  return (
+    <div className="space-y-6">
+      <div className={cn(card, "space-y-4")}>
+        <p className="text-sm font-medium">财务目标</p>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="年生活开支(万)">
+            <NumInput value={s.annualExpense} scale={10_000} onCommit={(v) => set({ annualExpense: v })} />
+          </Field>
+          <Field label="每月新增投资(万)">
+            <NumInput value={s.monthlyInvest} scale={10_000} onCommit={(v) => set({ monthlyInvest: v })} />
+          </Field>
+          <Field label="安全提取率(%)" hint="财务自由线 = 年开支 ÷ 提取率">
+            <NumInput value={s.withdrawalRate} scale={0.01} onCommit={(v) => set({ withdrawalRate: v })} />
+          </Field>
+          <Field label="生活费桶覆盖(年)">
+            <NumInput value={s.reserveYears} digits={1} onCommit={(v) => set({ reserveYears: v })} />
+          </Field>
+          <Field label="最大可承受亏损(%)">
+            <NumInput value={s.maxDrawdown} scale={0.01} onCommit={(v) => set({ maxDrawdown: v })} />
+          </Field>
+          <Field label="单只股票上限(%)">
+            <NumInput value={s.singleStockMax} scale={0.01} onCommit={(v) => set({ singleStockMax: v })} />
+          </Field>
+          <Field label="调仓默认分几个月">
+            <NumInput value={s.batchMonths} digits={0} onCommit={(v) => set({ batchMonths: Math.max(1, Math.round(v)) })} />
+          </Field>
+        </div>
+      </div>
+
+      <div className={cn(card, "space-y-4")}>
+        <p className="text-sm font-medium">目标配置(占总资产 %)</p>
+        <div className="space-y-3">
+          {SLEEVES.map((sl) => (
+            <div key={sl.key} className="grid grid-cols-[1fr_6rem_6rem] items-end gap-2">
+              <div>
+                <p className="text-sm">{sl.label}</p>
+                <p className="text-[11px] text-muted-foreground">{sl.hint}</p>
+              </div>
+              <Field label="下限">
+                <NumInput value={s.targets[sl.key].min} scale={0.01} digits={1} onCommit={(v) => set({ targets: { ...s.targets, [sl.key]: { ...s.targets[sl.key], min: v } } })} />
+              </Field>
+              <Field label="上限">
+                <NumInput value={s.targets[sl.key].max} scale={0.01} digits={1} onCommit={(v) => set({ targets: { ...s.targets, [sl.key]: { ...s.targets[sl.key], max: v } } })} />
+              </Field>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <div className={cn(card, "space-y-3")}>
+          <p className="text-sm font-medium">汇率(1 单位 = 人民币)</p>
+          <div className="grid grid-cols-3 gap-2">
+            {(["HKD", "EUR", "USD"] as const).map((c) => (
+              <Field key={c} label={c}>
+                <NumInput value={s.fx[c]} digits={4} onCommit={(v) => set({ fx: { ...s.fx, [c]: v } })} />
+              </Field>
+            ))}
+          </div>
+        </div>
+        <div className={cn(card, "space-y-3")}>
+          <p className="text-sm font-medium">压力测试跌幅(%)</p>
+          <div className="grid grid-cols-2 gap-2">
+            {(
+              [
+                ["cn_equity", "中国港股指数"],
+                ["global_equity", "全球股票"],
+                ["single", "单只股票"],
+                ["bond", "债券"],
+              ] as const
+            ).map(([k, label]) => (
+              <Field key={k} label={label}>
+                <NumInput value={s.shocks[k]} scale={0.01} digits={1} onCommit={(v) => set({ shocks: { ...s.shocks, [k]: -Math.abs(v) } })} />
+              </Field>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className={cn(card, "space-y-3")}>
+        <p className="text-sm font-medium">导入 / 导出</p>
+        <p className="text-xs text-muted-foreground">整份计划(持仓、参数、行动、笔记)存成一个 JSON。导入会替换当前计划,建议先导出备份。</p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={cn(btnGhost, "border px-3 py-2")} onClick={doExport}>
+            <Download className="h-3.5 w-3.5" /> 导出 JSON
+          </button>
+          <label className={cn(btnGhost, "cursor-pointer border px-3 py-2")}>
+            <Upload className="h-3.5 w-3.5" /> 从文件导入
+            <input
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) f.text().then(doImport);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+        <textarea className={cn(inputCls, "min-h-[80px] font-mono text-xs")} value={importText} onChange={(e) => setImportText(e.target.value)} placeholder="或者把 JSON 粘贴到这里" />
+        <button type="button" className={btnPrimary} disabled={!importText.trim()} onClick={() => doImport(importText)}>
+          导入粘贴的内容
+        </button>
+        {importMsg && <p className="text-xs text-muted-foreground">{importMsg}</p>}
+      </div>
+    </div>
+  );
+}
+
+// ── 页面 ────────────────────────────────────────────────────────────────────
+
+type Updater = (fn: (p: PlanDoc) => PlanDoc) => void;
+
+const TABS = [
+  { key: "overview", label: "总览", icon: PieChart },
+  { key: "holdings", label: "持仓", icon: Wallet },
+  { key: "advice", label: "建议", icon: Lightbulb },
+  { key: "actions", label: "行动", icon: ClipboardList },
+  // 单只股票的建仓契约。和上面四个是两件事:那边管整体该长什么样,
+  // 这里管某一笔具体怎么买、什么时候认错。
+  { key: "commitment", label: "建仓计划", icon: Target },
+  { key: "settings", label: "设置", icon: Settings2 },
+] as const;
+type Tab = (typeof TABS)[number]["key"];
+
+const SAVE_LABEL: Record<SaveState, string> = {
+  loading: "读取中…",
+  saving: "保存中…",
+  saved: "已保存到本机",
+  offline: "后端未连接,改动只存在这个浏览器",
+};
+
+export function Plan() {
+  const [params, setParams] = useSearchParams();
+  const raw = params.get("tab");
+  const tab: Tab = TABS.some((t) => t.key === raw) ? (raw as Tab) : "overview";
+  const { plan, update, state } = usePlan();
+  const today = ymd(new Date());
+  const sum = useMemo(() => summarize(plan), [plan]);
+  const advice = useMemo(() => buildSuggestions(plan, today, sum), [plan, today, sum]);
+  const pending = bucketActions(plan.actions, today);
+  const dueCount = pending.overdue.length + pending.thisMonth.length;
+
+  const goTab = (t: Tab) => {
+    const next = new URLSearchParams(params);
+    if (t === "overview") next.delete("tab");
+    else next.set("tab", t);
+    setParams(next, { replace: true });
+  };
+  const onDone = (id: string) => update((p) => ({ ...p, actions: completeAction(p.actions, id, today) }));
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-8 px-4 py-7 sm:px-6 sm:py-9">
       <div className="flex items-start gap-4">
         <div className="mt-1 grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-primary/10 text-primary ring-1 ring-primary/10">
-          <ClipboardList className="h-5 w-5" strokeWidth={1.8} />
+          <Wallet className="h-5 w-5" strokeWidth={1.8} />
         </div>
         <div className="min-w-0 flex-1">
           <p className="page-kicker">Investment plan</p>
-          <h1 className="mt-1.5 text-[30px] font-semibold leading-tight tracking-[-0.035em] sm:text-[32px]">
-            投资计划
-          </h1>
-          <p className="mt-2 text-sm text-muted-foreground">
-            先把规则写死,再让它每天告诉你下一步做什么。
-          </p>
+          <h1 className="mt-1.5 text-[30px] font-semibold leading-tight tracking-[-0.035em] sm:text-[32px]">投资计划</h1>
+          <p className="mt-2 text-sm text-muted-foreground">记下全部持仓,对照目标配置,把调仓拆成每个月要做的事。</p>
+        </div>
+        <span className={cn("hidden shrink-0 text-[11px] sm:block", state === "offline" ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
+          {SAVE_LABEL[state]}
+        </span>
+      </div>
+
+      <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
+        <div role="tablist" aria-label="投资计划栏目" className="inline-flex rounded-lg border bg-muted/30 p-1">
+          {TABS.map(({ key, label, icon: Icon }) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              onClick={() => goTab(key)}
+              className={cn(
+                "inline-flex items-center gap-2 whitespace-nowrap rounded-md px-3 py-2 text-sm transition-colors sm:px-4",
+                tab === key ? "bg-background font-medium text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Icon className="h-4 w-4" />
+              {label}
+              {key === "actions" && dueCount > 0 && (
+                <span className="grid h-4 min-w-4 place-items-center rounded-full bg-red-500 px-1 text-[10px] font-semibold leading-none text-white">
+                  {dueCount}
+                </span>
+              )}
+            </button>
+          ))}
         </div>
       </div>
-      {children}
-    </div>
-  );
+      {state === "offline" && <p className="text-xs text-amber-600 dark:text-amber-400 sm:hidden">{SAVE_LABEL.offline}</p>}
 
-  if (error) {
-    return shell(
-      <p className="rounded-2xl border border-dashed p-6 text-center text-sm text-muted-foreground">{error}</p>,
-    );
-  }
-  if (current) {
-    return shell(
-      <Detail plan={current} onChange={setCurrent}
-              onBack={() => { setCurrent(null); void load(); }} />,
-    );
-  }
-  if (creating) {
-    return shell(
-      <>
-        <button type="button" onClick={() => setCreating(false)}
-                className="text-xs text-muted-foreground transition hover:text-foreground">
-          ← 所有计划
-        </button>
-        <Create onCreated={(p) => { setCreating(false); setCurrent(p); }} />
-      </>,
-    );
-  }
-  if (!items) {
-    return shell(
-      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" />载入中…
-      </div>,
-    );
-  }
-
-  return shell(
-    <div className="space-y-6">
-      <Holdings />
-
-      <div className="space-y-4">
-      <button
-        type="button"
-        onClick={() => setCreating(true)}
-        className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition hover:opacity-90"
-      >
-        <Plus className="h-4 w-4" />新建计划
-      </button>
-
-      {items.length === 0 ? (
-        <p className="rounded-2xl border border-dashed p-6 text-center text-sm text-muted-foreground">
-          还没有计划。先选一只股票、定一个目标,看看它有多苛刻。
-        </p>
-      ) : (
-        <ul className="space-y-3">
-          {items.map((p) => (
-            <li key={p.id}>
-              <button
-                type="button"
-                onClick={() => void open(p.id)}
-                className="flex w-full items-center justify-between gap-3 rounded-2xl border bg-card p-5 text-left transition hover:border-primary/40"
-              >
-                <span>
-                  <span className="block text-[15px] font-medium">{p.name}</span>
-                  <span className="mt-0.5 block text-sm text-muted-foreground tabular-nums">
-                    {money(p.total_amount)} · {p.years} 年 · 建于 {p.created_at}
-                  </span>
-                </span>
-                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-              </button>
-            </li>
-          ))}
-        </ul>
+      {tab === "overview" && (
+        <>
+          <OverviewPanel plan={plan} sum={sum} advice={advice} today={today} onDone={onDone} goTab={goTab} />
+          {/* 上面那个压力测试用的是你设的假设跌幅;这个用真实行情,说的是实际发生过什么。 */}
+          <RealPriceHistory />
+        </>
       )}
-      </div>
-    </div>,
+      {tab === "holdings" && <HoldingsPanel plan={plan} sum={sum} update={update} today={today} />}
+      {tab === "advice" && <AdvicePanel plan={plan} advice={advice} update={update} today={today} />}
+      {tab === "actions" && <ActionsPanel plan={plan} update={update} today={today} />}
+      {tab === "commitment" && <Commitment />}
+      {tab === "settings" && <SettingsPanel plan={plan} update={update} />}
+    </div>
   );
 }

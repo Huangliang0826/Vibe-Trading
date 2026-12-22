@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from src.plan.feasibility import assess, find_drawdowns
 from src.plan.schedule import Instalment, Trigger, build_calendar
+from src.plan import doc_store
 from src.plan.holdings import by_direction, exposure, read_holdings
 from src.plan.portfolio_history import stress
 from src.plan.suggest import suggest
@@ -76,6 +77,10 @@ def _triggers(plan: dict) -> list[Trigger]:
                 metric=t.get("metric", ""), below=t.get("below"))
         for t in (plan.get("triggers") or [])
     ]
+
+
+class PlanDocBody(BaseModel):
+    plan: dict[str, Any]
 
 
 class FeasibilityRequest(BaseModel):
@@ -249,6 +254,18 @@ def register_plan_routes(app: FastAPI, *, require_auth: AuthDep) -> None:
         if plan is None:
             raise HTTPException(status_code=404, detail="找不到这个计划")
         return plan
+
+    @router.get("/state")
+    async def get_state():
+        """整份计划文档。前端整体读写,分析和建议在前端用纯函数算。"""
+        return doc_store.read_doc()
+
+    @router.put("/state")
+    async def put_state(body: PlanDocBody):
+        try:
+            return doc_store.write_doc(body.plan)
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail="计划文档过大") from exc
 
     @router.get("/holdings")
     async def holdings():
